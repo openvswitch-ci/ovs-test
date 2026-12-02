@@ -12439,6 +12439,111 @@ udp,orig=(src=10.1.1.2,dst=10.1.1.1,sport=4,dport=3),reply=(src=10.1.1.1,dst=10.
 OVS_VSWITCHD_STOP
 AT_CLEANUP
 
+AT_SETUP([ofproto-dpif - conntrack - event logging])
+OVS_VSWITCHD_START
+
+add_of_ports br0 1 2
+
+AT_DATA([flows.txt], [dnl
+table=0,priority=100,arp,action=normal
+table=0,priority=10,udp,action=ct(commit,zone=5,table=1)
+table=0,priority=20,udp,tp_src=7,action=ct(commit,zone=6,table=1)
+table=0,priority=20,udp,tp_src=10,action=ct(commit,force,zone=6,table=1)
+table=0,priority=1,action=drop
+table=1,priority=10,ct_state=+trk+new,action=2
+])
+AT_CHECK([ovs-ofctl add-flows br0 flows.txt])
+
+AT_CHECK([ovs-appctl conntrack/log-show], [0], [dnl
+logging: disabled
+zones: all
+])
+
+dnl Nothing is logged while disabled.
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'in_port(1),eth(src=50:54:00:00:00:09,dst=50:54:00:00:00:0a),eth_type(0x0800),ipv4(src=10.1.1.1,dst=10.1.1.2,proto=17,tos=0,ttl=64,frag=no),udp(src=1,dst=2)'])
+OVS_WAIT_UNTIL([ovs-appctl dpctl/dump-conntrack | grep -q 'zone=5'])
+AT_CHECK([ovs-appctl dpctl/flush-conntrack])
+AT_CHECK([ovs-appctl conntrack/log-set bogus], [2], [], [ignore])
+dnl A bad argument is rejected without applying the good ones.
+AT_CHECK([ovs-appctl conntrack/log-set enable bogus], [2], [], [ignore])
+AT_CHECK([ovs-appctl conntrack/log-show | head -1], [0], [logging: disabled
+])
+
+AT_CHECK([ovs-appctl conntrack/log-set enable])
+AT_CHECK([ovs-appctl conntrack/log-show], [0], [dnl
+logging: enabled
+zones: all
+])
+
+dnl A single line, carrying both the creation and the purge, is written
+dnl when the connection is flushed -- nothing is logged at creation time.
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'in_port(1),eth(src=50:54:00:00:00:09,dst=50:54:00:00:00:0a),eth_type(0x0800),ipv4(src=10.1.1.1,dst=10.1.1.2,proto=17,tos=0,ttl=64,frag=no),udp(src=3,dst=4)'])
+OVS_WAIT_UNTIL([ovs-appctl dpctl/dump-conntrack | grep -q 'zone=5'])
+AT_CHECK([grep -c '|conntrack_log' ovs-vswitchd.log], [1], [0
+])
+AT_CHECK([ovs-appctl dpctl/flush-conntrack])
+OVS_WAIT_UNTIL([grep -q '|conntrack_log|INFO|udp,' ovs-vswitchd.log])
+
+dnl The line describes the connection the way dpctl/dump-conntrack does,
+dnl then adds when it was created and purged, its age, and the reason.
+AT_CHECK([grep '|conntrack_log' ovs-vswitchd.log | sed 's/.*|INFO|//; s/start=[[0-9-]]*T[[0-9:.]]*Z/start=S/; s/stop=[[0-9-]]*T[[0-9:.]]*Z/stop=P/; s/age=[[0-9]]*ms/age=Ams/'], [0], [dnl
+udp,orig=(src=10.1.1.1,dst=10.1.1.2,sport=3,dport=4),reply=(src=10.1.1.2,dst=10.1.1.1,sport=4,dport=3),zone=5,start=S,stop=P,age=Ams,reason=flushed
+])
+
+dnl Restrict logging to some zones.
+AT_CHECK([ovs-appctl conntrack/log-set zones=6,10-12])
+AT_CHECK([ovs-appctl conntrack/log-show], [0], [dnl
+logging: enabled
+zones: 6,10-12
+])
+AT_CHECK([ovs-appctl conntrack/log-set zones=70000], [2], [], [ignore])
+AT_CHECK([ovs-appctl conntrack/log-set zones=9-3], [2], [], [ignore])
+
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'in_port(1),eth(src=50:54:00:00:00:09,dst=50:54:00:00:00:0a),eth_type(0x0800),ipv4(src=10.1.1.1,dst=10.1.1.2,proto=17,tos=0,ttl=64,frag=no),udp(src=5,dst=6)'])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'in_port(1),eth(src=50:54:00:00:00:09,dst=50:54:00:00:00:0a),eth_type(0x0800),ipv4(src=10.1.1.1,dst=10.1.1.2,proto=17,tos=0,ttl=64,frag=no),udp(src=7,dst=8)'])
+AT_CHECK([ovs-appctl dpctl/flush-conntrack])
+OVS_WAIT_UNTIL([grep -q 'sport=7,dport=8),.*zone=6,' ovs-vswitchd.log])
+dnl The zone-5 connection (tp_src=5) was purged too, but zone 5 is now
+dnl filtered out: its line, distinguished by its source port, never appears
+dnl (the zone=5 line already in the log above is from an earlier connection,
+dnl logged before the filter was narrowed).
+AT_CHECK([grep -c 'sport=5,dport=6)' ovs-vswitchd.log], [1], [0
+])
+
+dnl A connection that times out is logged by the 'ct_clean' sweep thread,
+dnl with reason=expired.  Move the clock in one step well past the 60 second
+dnl UDP timeout, so that the sweep purges it 100 seconds after it was created.
+dnl The line must still report when it expired, not when it was purged.
+AT_CHECK([ovs-appctl time/stop])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'in_port(1),eth(src=50:54:00:00:00:09,dst=50:54:00:00:00:0a),eth_type(0x0800),ipv4(src=10.1.1.1,dst=10.1.1.2,proto=17,tos=0,ttl=64,frag=no),udp(src=7,dst=9)'])
+OVS_WAIT_UNTIL([ovs-appctl dpctl/dump-conntrack | grep -q 'dport=9),'])
+AT_CHECK([ovs-appctl time/warp 100000], [0], [ignore])
+OVS_WAIT_UNTIL([grep -q '|conntrack_log.*sport=7,dport=9),.*reason=expired' ovs-vswitchd.log])
+AT_CHECK([grep '|conntrack_log.*sport=7,dport=9),' ovs-vswitchd.log | sed 's/.*|INFO|//; s/start=[[0-9-]]*T[[0-9:.]]*Z/start=S/; s/stop=[[0-9-]]*T[[0-9:.]]*Z/stop=P/'], [0], [dnl
+udp,orig=(src=10.1.1.1,dst=10.1.1.2,sport=7,dport=9),reply=(src=10.1.1.2,dst=10.1.1.1,sport=9,dport=7),zone=6,start=S,stop=P,age=60000ms,reason=expired
+])
+
+dnl A connection replaced by a new one is logged with reason=replaced when
+dnl the sweep purges it.  Its end time is not recorded, so it ends when it is
+dnl purged.  Here ct(force) sees a reply-direction packet 5 seconds after the
+dnl connection was created, so it replaces the connection with a new one in
+dnl the other direction.  The clock is still stopped, so the sweep purges the
+dnl old connection exactly 105 seconds after it was created.
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'in_port(1),eth(src=50:54:00:00:00:09,dst=50:54:00:00:00:0a),eth_type(0x0800),ipv4(src=10.1.1.1,dst=10.1.1.2,proto=17,tos=0,ttl=64,frag=no),udp(src=7,dst=10)'])
+OVS_WAIT_UNTIL([ovs-appctl dpctl/dump-conntrack | grep -q 'sport=7,dport=10),reply'])
+AT_CHECK([ovs-appctl time/warp 5000], [0], [ignore])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'in_port(1),eth(src=50:54:00:00:00:0a,dst=50:54:00:00:00:09),eth_type(0x0800),ipv4(src=10.1.1.2,dst=10.1.1.1,proto=17,tos=0,ttl=64,frag=no),udp(src=10,dst=7)'])
+OVS_WAIT_UNTIL([ovs-appctl dpctl/dump-conntrack | grep -q 'sport=10,dport=7),reply'])
+AT_CHECK([ovs-appctl time/warp 100000], [0], [ignore])
+OVS_WAIT_UNTIL([test `grep -c '|conntrack_log.*dport=10)' ovs-vswitchd.log` = 2])
+AT_CHECK([grep '|conntrack_log.*dport=10)' ovs-vswitchd.log | sed 's/.*|INFO|//; s/start=[[0-9-]]*T[[0-9:.]]*Z/start=S/; s/stop=[[0-9-]]*T[[0-9:.]]*Z/stop=P/' | sort], [0], [dnl
+udp,orig=(src=10.1.1.1,dst=10.1.1.2,sport=7,dport=10),reply=(src=10.1.1.2,dst=10.1.1.1,sport=10,dport=7),zone=6,start=S,stop=P,age=105000ms,reason=replaced
+udp,orig=(src=10.1.1.2,dst=10.1.1.1,sport=10,dport=7),reply=(src=10.1.1.1,dst=10.1.1.2,sport=7,dport=10),zone=6,start=S,stop=P,age=60000ms,reason=expired
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
 AT_SETUP([ofproto-dpif - conntrack - related nat])
 OVS_VSWITCHD_START
 

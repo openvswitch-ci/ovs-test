@@ -228,3 +228,31 @@ recirculation (only in balance-tcp mode).
 When this is the case, the above command prints the load-balancing information
 of the bonds configured in datapath \fIdp\fR showing the interface associated
 with each bucket (hash).
+.
+.IP "\fBconntrack/log-set\fR [\fBenable\fR | \fBdisable\fR] \
+[\fBzones=\fIlist\fR]"
+Configures logging of userspace connection tracking lifecycles (disabled by
+default).  Each connection logs exactly one line, written when it is purged:
+the connection as \fBdpctl/dump-conntrack\fR would show it, followed by when
+it was created (\fBstart\fR) and ended (\fBstop\fR), how long it lived
+(\fBage\fR), and why it was removed (\fBreason\fR, one of \fBexpired\fR,
+\fBflushed\fR, or \fBreplaced\fR, for a connection replaced by a new one on
+the same addresses and ports).  A connection ends when it expires, even if it
+is purged some time later, or when it is flushed.  A replaced connection's
+end time is not recorded, so it ends when it is purged, which can be later
+than when it was replaced.  \fBzones\fR limits logging to connections
+in the given conntrack zones, as a comma-separated list of zone numbers and
+ranges such as \fB1,5,10\-20\fR, or \fBall\fR (the default).  The line is
+written inline, by whichever thread is already removing the connection (the
+sweep thread for a normal expiry, or whatever thread handles an explicit
+flush) under the \fBconntrack_log\fR vlog module at \fBinfo\fR level; removal
+of the connection itself is unconditional and is never delayed by this.
+Output is rate limited to 1000 lines per second, with bursts of up to 10000,
+so that a connection storm cannot flood the log; skipped lines are counted by
+the \fBconntrack_log_ratelimited\fR coverage counter.
+\fBvlog/disable\-rate\-limit conntrack_log\fR lifts the limit.  Like other
+log messages, the lines also go to syslog by default;
+\fBvlog/set conntrack_log:syslog:off\fR keeps them out of it.
+.
+.IP "\fBconntrack/log-show\fR"
+Prints the current connection tracking logging configuration.

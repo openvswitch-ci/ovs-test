@@ -296,3 +296,26 @@ AT_CLEANUP
 AT_SETUP([Conntrack Library - FTP ALG parsing])
 AT_CHECK([ovstest test-conntrack ftp-alg-large-payload])
 AT_CLEANUP
+
+AT_SETUP([Conntrack Library - event logging rate limit])
+dnl Each run has two threads create 10000 connections each, then flushes
+dnl all 20000 at once.
+dnl
+dnl Logging off: nothing is written.
+AT_CHECK([ovstest test-conntrack benchmark-new-conns 2 10000 off off.log],
+  [0], [ignore])
+AT_CHECK([grep -c '|conntrack_log|INFO|udp,' off.log], [1], [0
+])
+dnl Default rate limit: the 10000-line burst is written, and most of the
+dnl rest is skipped.  (A few more lines can get through as the limit
+dnl refills at one line per millisecond during the flush.)
+AT_CHECK([ovstest test-conntrack benchmark-new-conns 2 10000 on on.log],
+  [0], [ignore])
+AT_CHECK([n=`grep -c '|conntrack_log|INFO|udp,' on.log`
+          test $n -ge 10000 && test $n -lt 20000])
+dnl With the rate limit disabled, every connection is logged.
+AT_CHECK([ovstest test-conntrack benchmark-new-conns 2 10000 unlimited u.log],
+  [0], [ignore])
+AT_CHECK([grep -c '|conntrack_log|INFO|udp,' u.log], [0], [20000
+])
+AT_CLEANUP

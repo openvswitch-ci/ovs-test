@@ -156,6 +156,9 @@ struct conn {
     bool alg_related; /* True if alg data connection. */
 
     uint32_t tp_id; /* Timeout policy ID. */
+
+    long long created; /* Creation time, in 'time_msec()' units.  Immutable
+                        * once the connection is inserted. */
 };
 
 enum ct_update_res {
@@ -263,5 +266,10 @@ struct ct_l4_proto {
     void (*conn_get_protoinfo)(const struct conn *,
                                struct ct_dpif_protoinfo *);
 };
+
+/* Describes 'conn' as of 'now' in 'entry', the way "dpctl/dump-conntrack"
+ * reports it.  The caller must release 'entry' with ct_dpif_entry_uninit(). */
+void conn_to_ct_dpif_entry(const struct conn *, struct ct_dpif_entry *,
+                           long long now);
 
 #endif /* conntrack-private.h */

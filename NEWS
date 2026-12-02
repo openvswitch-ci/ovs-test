@@ -12,6 +12,19 @@ Post-v4.0.0
      (e.g. ovsdb-server, ovsdb-client) now link only libopenvswitchutils.
      Programs that link libopenvswitch must now also link libopenvswitchutils
      (handled automatically via pkg-config).
+   - Userspace datapath:
+     * Added optional logging of connection tracking lifecycles.  Each
+       connection logs exactly one line, written when it is purged: the
+       connection as 'dpctl/dump-conntrack' shows it, plus when it was
+       created and when it expired or was flushed, its age, and why it was
+       removed.  The line is written inline by whichever thread already
+       removes the connection (the sweep thread, or whatever thread handles
+       an explicit flush) -- never a PMD thread.  Enable with 'ovs-appctl
+       conntrack/log-set enable [zones=LIST]'.  Logging can be limited to
+       some conntrack zones, and output is rate limited to 1000 lines per
+       second (bursts of up to 10000) so that a connection storm cannot
+       flood the log; 'ovs-appctl vlog/disable-rate-limit conntrack_log'
+       lifts the limit.
 
 
 v4.0.0 - 17 Aug 2026
