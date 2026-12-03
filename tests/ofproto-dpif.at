@@ -11694,21 +11694,34 @@ OVS_VSWITCHD_STOP(["/over.*resubmit actions/d"])
 AT_CLEANUP
 
 AT_SETUP([ofproto-dpif - too many output actions])
+dnl too_many_output_actions() is a Linux-only check, against the number of
+dnl packets the kernel will queue to a software port.
+AT_SKIP_IF([test "`uname -s`" != Linux])
+AT_SKIP_IF([test "`cat /proc/sys/net/core/netdev_max_backlog`" -ge 4000])
 OVS_VSWITCHD_START
 add_of_ports br0 1
-(for i in `seq 1 12`; do
+dnl Nine levels of doubling give about 4600 outputs, enough to pass a
+dnl default backlog of 1000 while staying inside the resubmit budget.  More
+dnl levels would take the action list past 64 kB, and it would then be
+dnl slow-pathed for being oversized rather than for its outputs.
+(for i in `seq 1 9`; do
      j=`expr $i + 1`
      echo "in_port=$i, actions=resubmit:$j, resubmit:$j, local"
  done
- echo "in_port=13, actions=local,local,local,local,local,local,local,local") > flows
+ echo "in_port=10, actions=local,local,local,local,local,local,local,local") > flows
 AT_CHECK([ovs-ofctl add-flows br0 flows])
 AT_CHECK([ovs-appctl -vpoll_loop:off ofproto/trace br0 'in_port=1'], [0], [stdout])
 AT_CHECK([grep -c -e '- Uses action(s) not supported by datapath' stdout],
   [0], [1
 ])
-AT_CHECK([grep -c 'resubmits yielded over 64 kB of actions' stdout], [0], [1
+dnl Both limits slow-path the flow and say the same thing, so check which
+dnl one did it.
+AT_CHECK([ovs-appctl coverage/read-counter xlate_actions_too_many_output],
+  [0], [1
 ])
-OVS_VSWITCHD_STOP(["/resubmits yielded over 64 kB of actions/d"])
+AT_CHECK([ovs-appctl coverage/read-counter xlate_actions_oversize], [0], [0
+])
+OVS_VSWITCHD_STOP
 AT_CLEANUP
 
 AT_SETUP([ofproto-dpif - stack too deep])
