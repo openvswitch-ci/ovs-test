@@ -623,6 +623,9 @@ mcast_snooping_leave_group(struct mcast_snooping *ms,
 
     grp = mcast_snooping_lookup(ms, addr, vlan);
     if (grp && mcast_group_delete_bundle(ms, grp, port)) {
+        if (!mcast_group_has_bundles(ms, grp)) {
+            mcast_snooping_flush_group__(ms, grp);
+        }
         ms->need_revalidate = true;
         return true;
     }
@@ -963,8 +966,11 @@ mcast_snooping_wait__(struct mcast_snooping *ms)
 
         if (!ovs_list_is_empty(&ms->group_lru)) {
             grp = mcast_group_from_lru_node(ms->group_lru.next);
-            bundle = mcast_group_bundle_from_lru_node(grp->bundle_lru.next);
-            msec = bundle->expires * 1000LL;
+            if (mcast_group_has_bundles(ms, grp)) {
+                bundle = mcast_group_bundle_from_lru_node(
+                    grp->bundle_lru.next);
+                msec = bundle->expires * 1000LL;
+            }
         }
 
         if (!ovs_list_is_empty(&ms->mrouter_lru)) {
