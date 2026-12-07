@@ -571,10 +571,14 @@ static void
 udpif_stop_threads(struct udpif *udpif, bool delete_flows)
 {
     if (udpif && (udpif->n_handlers != 0 || udpif->n_revalidators != 0)) {
+        bool paused = latch_is_set(&udpif->pause_latch);
         size_t i;
 
         /* Tell the threads to exit. */
         latch_set(&udpif->exit_latch);
+        if (paused) {
+            udpif_resume_revalidators(udpif);
+        }
 
         /* Wait for the threads to exit.  Quiesce because this can take a long
          * time.. */
@@ -587,6 +591,11 @@ udpif_stop_threads(struct udpif *udpif, bool delete_flows)
         }
         dpif_disable_upcall(udpif->dpif);
         ovsrcu_quiesce_end();
+
+        if (paused) {
+            /* Keep the new revalidators paused across the restart. */
+            latch_set(&udpif->pause_latch);
+        }
 
         if (delete_flows) {
             for (i = 0; i < udpif->n_revalidators; i++) {
@@ -655,6 +664,9 @@ udpif_start_threads(struct udpif *udpif, uint32_t n_handlers_,
                 "revalidator", udpif_revalidator, revalidator);
         }
         ovsrcu_quiesce_end();
+        if (latch_is_set(&udpif->pause_latch)) {
+            ovs_barrier_block(&udpif->pause_barrier);
+        }
     }
 }
 
