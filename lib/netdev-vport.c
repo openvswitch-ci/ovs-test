@@ -126,12 +126,62 @@ netdev_vport_class_get_dpif_port(const struct netdev_class *class)
     return is_vport_class(class) ? vport_class_cast(class)->dpif_port : NULL;
 }
 
+/* In a userspace datapath, ip6gre and ip6erspan tunnels use the datapath port
+ * of gre and erspan tunnels.  The kernel needs a device per IP family, but in
+ * userspace, separate ports would all listen for IP protocol 47 on the same
+ * addresses, and only the port added first would receive the packets.  One
+ * port carries both families, as for vxlan and geneve tunnels. */
+struct vport_shared_port {
+    const char *type;           /* Tunnel type. */
+    const char *dpif_type;      /* Type of its datapath port. */
+    const char *dpif_port;      /* Name of its datapath port. */
+};
+
+static const struct vport_shared_port vport_shared_ports[] = {
+    { "ip6gre", "gre", "gre_sys" },
+    { "ip6erspan", "erspan", "erspan_sys" },
+};
+
+static const struct vport_shared_port *
+netdev_vport_get_shared_port(const struct netdev *netdev)
+{
+    const char *dpif_type = netdev_get_dpif_type(netdev);
+
+    if (!dpif_type || !strcmp(dpif_type, "system")) {
+        return NULL;
+    }
+
+    for (size_t i = 0; i < ARRAY_SIZE(vport_shared_ports); i++) {
+        if (!strcmp(netdev_get_type(netdev), vport_shared_ports[i].type)) {
+            return &vport_shared_ports[i];
+        }
+    }
+
+    return NULL;
+}
+
+/* Returns the type of the datapath port of 'netdev'. */
+const char *
+netdev_vport_get_dpif_port_type(const struct netdev *netdev)
+{
+    const struct vport_shared_port *shared =
+        netdev_vport_get_shared_port(netdev);
+
+    return shared ? shared->dpif_type : netdev_get_type(netdev);
+}
+
 const char *
 netdev_vport_get_dpif_port(const struct netdev *netdev,
                            char namebuf[], size_t bufsize)
 {
+    const struct vport_shared_port *shared =
+        netdev_vport_get_shared_port(netdev);
     const struct netdev_class *class = netdev_get_class(netdev);
     const char *dpif_port = netdev_vport_class_get_dpif_port(class);
+
+    if (shared) {
+        return shared->dpif_port;
+    }
 
     if (!dpif_port) {
         return netdev_get_name(netdev);

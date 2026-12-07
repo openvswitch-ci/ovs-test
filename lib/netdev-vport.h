@@ -47,5 +47,6 @@ enum { NETDEV_VPORT_NAME_BUFSIZE = 16 };
 const char *netdev_vport_get_dpif_port(const struct netdev *,
                                        char namebuf[], size_t bufsize)
     OVS_WARN_UNUSED_RESULT;
+const char *netdev_vport_get_dpif_port_type(const struct netdev *);
 
 #endif /* netdev-vport.h */

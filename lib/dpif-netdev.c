@@ -1739,7 +1739,8 @@ dpif_netdev_port_add(struct dpif *dpif, struct netdev *netdev,
     }
     if (!error) {
         *port_nop = port_no;
-        error = do_add_port(dp, dpif_port, netdev_get_type(netdev), port_no);
+        error = do_add_port(dp, dpif_port,
+                            netdev_vport_get_dpif_port_type(netdev), port_no);
     }
     ovs_rwlock_unlock(&dp->port_rwlock);
 

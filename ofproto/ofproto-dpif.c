@@ -4163,6 +4163,13 @@ port_add(struct ofproto *ofproto_, struct netdev *netdev)
         return 0;
     }
 
+    if (netdev_get_tunnel_config(netdev)) {
+        struct dpif *dpif = ofproto->backer->dpif;
+
+        /* The datapath port of a tunnel depends on the datapath type. */
+        netdev_set_dpif_type(netdev, dpif_normalize_type(dpif_type(dpif)));
+    }
+
     dp_port_name = netdev_vport_get_dpif_port(netdev, namebuf, sizeof namebuf);
     if (!dpif_port_exists(ofproto->backer->dpif, dp_port_name)) {
         odp_port_t port_no = ODPP_NONE;
