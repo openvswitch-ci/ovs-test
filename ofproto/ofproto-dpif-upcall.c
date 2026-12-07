@@ -815,6 +815,40 @@ udpif_flush_all_datapaths(void)
     }
 }
 
+void
+ofproto_set_vlan_limit(int vlan_limit)
+{
+    struct udpif *udpif;
+    int limit = (vlan_limit <= 0 ? FLOW_MAX_VLAN_HEADERS
+                 : MIN(vlan_limit, FLOW_MAX_VLAN_HEADERS));
+
+    if (limit == flow_vlan_limit) {
+        return;
+    }
+
+    /* Drain upcalls and remove keys while the old limit still applies. */
+    LIST_FOR_EACH (udpif, list_node, &all_udpifs) {
+        if (udpif->backer->recv_set_enable) {
+            udpif_stop_threads(udpif, true);
+            dpif_flow_flush(udpif->dpif);
+        }
+    }
+
+    flow_vlan_limit = limit;
+
+    /* A PMD can extract a key before taking the upcall lock.  Let any
+     * packets parsed with the old limit leave the PMDs before restarting. */
+    if (!ovs_list_is_empty(&all_udpifs)) {
+        ovsrcu_synchronize();
+    }
+
+    LIST_FOR_EACH (udpif, list_node, &all_udpifs) {
+        if (udpif->backer->recv_set_enable) {
+            udpif_set_threads(udpif, n_handlers, n_revalidators);
+        }
+    }
+}
+
 static bool
 udpif_use_ufid(struct udpif *udpif)
 {

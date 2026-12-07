@@ -9824,14 +9824,16 @@ ADD_CVLAN(p0.4094, at_ns0, 100, "10.2.2.1/24")
 ADD_CVLAN(p1.4094, at_ns1, 100, "10.2.2.2/24")
 
 AT_CHECK([ovs-ofctl add-flow br0 "priority=1 action=normal"])
+AT_CHECK([ovs-ofctl add-flow br0 "priority=100 dl_type=0x8100 action=drop"])
 
 OVS_WAIT_UNTIL([ip netns exec at_ns0 ping -c 1 10.2.2.2])
 
-dnl CVLAN traffic should match the flow and drop
-AT_CHECK([ovs-appctl revalidator/purge])
+dnl With only the outer tag parsed, the inner 802.1Q tag matches the drop rule.
 AT_CHECK([ovs-vsctl set Open_vSwitch . other_config:vlan-limit=1])
-AT_CHECK([ovs-ofctl add-flow br0 "priority=100 dl_type=0x8100 action=drop"])
 NS_CHECK_EXEC([at_ns0], [ping -q -c 1 -W 3 10.2.2.2], [1], [ignore])
+
+AT_CHECK([ovs-vsctl set Open_vSwitch . other_config:vlan-limit=0])
+NS_CHECK_EXEC([at_ns0], [ping -q -c 1 -W 3 10.2.2.2], [0], [ignore])
 
 OVS_TRAFFIC_VSWITCHD_STOP
 AT_CLEANUP

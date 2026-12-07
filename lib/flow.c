@@ -3706,16 +3706,6 @@ minimask_has_extra(const struct minimask *a, const struct minimask *b)
     return false;
 }
 
-void
-flow_limit_vlans(int vlan_limit)
-{
-    if (vlan_limit <= 0) {
-        flow_vlan_limit = FLOW_MAX_VLAN_HEADERS;
-    } else {
-        flow_vlan_limit = MIN(vlan_limit, FLOW_MAX_VLAN_HEADERS);
-    }
-}
-
 struct netdev *
 flow_get_tunnel_netdev(struct flow_tnl *tunnel)
 {
