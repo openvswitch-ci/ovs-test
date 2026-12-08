@@ -17,6 +17,8 @@ Post-v4.0.0
      (e.g. ovsdb-server, ovsdb-client) now link only libopenvswitchutils.
      Programs that link libopenvswitch must now also link libopenvswitchutils
      (handled automatically via pkg-config).
+   - DPDK:
+     * Add support for DPDK 26.11.
 
 
 v4.0.0 - 17 Aug 2026
