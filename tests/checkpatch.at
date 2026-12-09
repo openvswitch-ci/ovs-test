@@ -215,6 +215,40 @@ try_checkpatch \
     Signed-off-by: A" \
    "ERROR: Patch lacks author."
 
+# A mail header quotes a display name with special characters and RFC 2047
+# encodes a non-ASCII one, while the sign-off carries the plain name.
+try_checkpatch \
+   "From: \"A. B\" <ab@example.com>
+
+    Signed-off-by: A. B <ab@example.com>"
+try_checkpatch \
+   "From: =?UTF-8?q?Jo=C3=A3o?= <j@example.com>
+
+    Signed-off-by: João <j@example.com>"
+try_checkpatch \
+   "From: \"A. B\" <ab@example.com>
+
+    Signed-off-by: C <c@example.com>" \
+   "ERROR: Author A. B <ab@example.com> needs to sign off."
+
+# Parsing takes text in parentheses as a comment, so such an author is
+# compared as is, and the error shows it unchanged.
+try_checkpatch \
+   "From: A \\(X\\) <a@example.com>
+
+    Signed-off-by: A \\(X\\) <a@example.com>"
+try_checkpatch \
+   "From: A \\(X\\) <a@example.com>
+
+    Signed-off-by: A <a@example.com>" \
+   "ERROR: Author A \\(X\\) <a@example.com> needs to sign off."
+
+# An Author: line, as in the commits checked with -N, is taken as is.
+try_checkpatch \
+   "Author: A \"Nick\" B <a@example.com>
+
+    Signed-off-by: A \"Nick\" B <a@example.com>"
+
 AT_CLEANUP
 
 

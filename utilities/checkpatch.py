@@ -15,6 +15,8 @@
 # limitations under the License.
 
 import email
+import email.header
+import email.utils
 import getopt
 import os
 import re
@@ -895,6 +897,24 @@ def do_authors_exist(authors):
     return missing_authors
 
 
+def normalize_author(author):
+    # A mail header quotes a display name with special characters, such
+    # as a '.', and RFC 2047 encodes a non-ASCII one, while Signed-off-by
+    # tags carry the plain name.  Decode and unquote the name, so the
+    # author can be compared with the tags.  Parsing takes text in
+    # parentheses as a comment and may split the name in the wrong place,
+    # so keep the author as is unless it gives back the address in '<>'.
+    if not author:
+        return author
+    decoded = str(email.header.make_header(
+        email.header.decode_header(author)))
+    in_brackets = re.search(r'<([^<>]+)>\s*$', decoded)
+    name, address = email.utils.parseaddr(decoded)
+    if not in_brackets or not name or address != in_brackets.group(1):
+        return author
+    return '%s <%s>' % (name, address)
+
+
 def ovs_checkpatch_parse(text, filename, author=None, committer=None):
     global print_file_name, total_line, checking_file, \
         empty_return_check_state, missing_authors
@@ -1020,7 +1040,10 @@ def ovs_checkpatch_parse(text, filename, author=None, committer=None):
             elif is_committer.match(line):
                 committer = is_committer.match(line).group(2)
             elif is_author.match(line):
-                author = is_author.match(line).group(2)
+                m = is_author.match(line)
+                author = m.group(2)
+                if m.group(1).lower() == 'from':
+                    author = normalize_author(author)
             elif is_subject.match(line):
                 run_subject_checks(line, spellcheck)
             elif is_signature.match(line):
@@ -1150,9 +1173,11 @@ def ovs_checkpatch_file(filename):
     for part in mail.walk():
         if part.get_content_maintype() == 'multipart':
             continue
+    author = mail['Author']
+    if author is None:
+        author = normalize_author(mail['From'])
     result = ovs_checkpatch_parse(part.get_payload(decode=False), filename,
-                                  mail.get('Author', mail['From']),
-                                  mail['Commit'])
+                                  author, mail['Commit'])
 
     if not mail['Subject'] or not mail['Subject'].strip():
         if mail['Subject']:
