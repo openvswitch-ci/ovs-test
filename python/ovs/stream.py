@@ -368,7 +368,7 @@ class PassiveStream(object):
             raise Exception('Unknown connection string')
 
         try:
-            sock.listen(64)
+            sock.listen(ovs.socket_util.LISTEN_BACKLOG)
         except socket.error as e:
             vlog.err("%s: listen: %s" % (name, os.strerror(e.error)))
             sock.close()

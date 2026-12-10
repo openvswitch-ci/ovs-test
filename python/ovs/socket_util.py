@@ -31,6 +31,9 @@ except ImportError:
 
 vlog = ovs.vlog.Vlog("socket_util")
 
+# Backlog size used for listening sockets.
+LISTEN_BACKLOG = 256
+
 
 def make_short_name(long_name):
     if long_name is None:

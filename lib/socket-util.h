@@ -71,6 +71,9 @@ int get_mtime(const char *file_name, struct timespec *mtime);
 
 char *describe_fd(int fd);
 
+/* Backlog size used for listening sockets. */
+#define LISTEN_BACKLOG 256
+
 /* Default value of dscp bits for connection between controller and manager.
  * Value of IPTOS_PREC_INTERNETCONTROL = 0xc0 which is defined
  * in <netinet/ip.h> is used. */
