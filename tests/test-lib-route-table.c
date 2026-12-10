@@ -19,6 +19,9 @@
 #undef NDEBUG
 
 #include <linux/rtnetlink.h>
+#ifdef HAVE_LINUX_LWTUNNEL_H
+#include <linux/lwtunnel.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -36,6 +39,18 @@
 /* Definition was added in Linux v4.18. */
 #ifndef RTPROT_BGP
 #define RTPROT_BGP 186
+#endif
+
+/* From linux/lwtunnel.h, which was introduced in Linux 4.3.  The enumerators
+ * past the ones we use are left out. */
+#ifndef HAVE_LINUX_LWTUNNEL_H
+enum lwtunnel_encap_types {
+    LWTUNNEL_ENCAP_NONE,
+    LWTUNNEL_ENCAP_MPLS,
+    LWTUNNEL_ENCAP_IP,
+    LWTUNNEL_ENCAP_ILA,
+    LWTUNNEL_ENCAP_IP6,
+};
 #endif
 
 static char *
@@ -70,6 +85,39 @@ rt_table_name(uint32_t id)
            tid;
 }
 
+/* Prints the lightweight tunnel encapsulation of a next hop, if any.  Nothing
+ * is printed for a next hop without encapsulation, so that the expected
+ * output of tests that do not exercise encapsulation stays unchanged. */
+static void
+print_lwt_tunnel(const struct route_data_lwt_tunnel *lwt)
+{
+    struct ds addr = DS_EMPTY_INITIALIZER;
+
+    if (lwt->encap_type == LWTUNNEL_ENCAP_NONE) {
+        return;
+    }
+
+    printf(" encap: %s",
+           lwt->encap_type == LWTUNNEL_ENCAP_IP ? "ip" :
+           lwt->encap_type == LWTUNNEL_ENCAP_IP6 ? "ip6" :
+           "unsupported");
+    if (lwt->id_present) {
+        printf(" id: %"PRIu64, lwt->id);
+    }
+
+    ipv6_format_mapped(&lwt->dst, &addr);
+    printf(" dst: %s", ds_cstr(&addr));
+
+    ds_clear(&addr);
+    ipv6_format_mapped(&lwt->src, &addr);
+    printf(" src: %s", ds_cstr(&addr));
+
+    printf(" ttl: %"PRIu8" tos: %"PRIu8" flags: 0x%"PRIx16,
+           lwt->ttl, lwt->tos, lwt->flags);
+
+    ds_destroy(&addr);
+}
+
 static void
 test_lib_route_table_handle_msg(const struct route_table_msg *change,
                                 void *data OVS_UNUSED,
@@ -96,13 +144,15 @@ test_lib_route_table_handle_msg(const struct route_table_msg *change,
     LIST_FOR_EACH (rdnh, nexthop_node, &rd->nexthops) {
         ds_clear(&nexthop_addr);
         ipv6_format_mapped(&rdnh->addr, &nexthop_addr);
-        printf("    %s/%u nexthop family: %s addr: %s ifname: %s\n",
+        printf("    %s/%u nexthop family: %s addr: %s ifname: %s",
                ds_cstr(&rta_dst), rd->rtm_dst_len,
                rdnh->family == AF_INET ? "AF_INET" :
                rdnh->family == AF_INET6 ? "AF_INET6" :
                "UNKNOWN",
                ds_cstr(&nexthop_addr),
                rdnh->ifname);
+        print_lwt_tunnel(&rdnh->lwt);
+        printf("\n");
     }
 
     ds_destroy(&nexthop_addr);

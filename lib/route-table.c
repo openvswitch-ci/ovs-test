@@ -25,8 +25,12 @@
 #include <sys/socket.h>
 #include <linux/fib_rules.h>
 #include <linux/rtnetlink.h>
+#ifdef HAVE_LINUX_LWTUNNEL_H
+#include <linux/lwtunnel.h>
+#endif
 #include <net/if.h>
 
+#include "byte-order.h"
 #include "coverage.h"
 #include "hash.h"
 #include "netdev.h"
@@ -49,6 +53,40 @@
 #define FRA_SUPPRESS_PREFIXLEN 14 /* Linux 3.12 */
 #define FRA_TABLE 15 /* Linux 2.6.19 */
 #define FRA_PROTOCOL 21 /* Linux 4.17 */
+#define RTA_ENCAP_TYPE 21 /* Linux 4.3 */
+#define RTA_ENCAP 22 /* Linux 4.3 */
+
+/* From linux/lwtunnel.h, which was introduced in Linux 4.3.  The enumerators
+ * past the ones we use are left out. */
+#ifndef HAVE_LINUX_LWTUNNEL_H
+enum lwtunnel_encap_types {
+    LWTUNNEL_ENCAP_NONE,
+    LWTUNNEL_ENCAP_MPLS,
+    LWTUNNEL_ENCAP_IP,
+    LWTUNNEL_ENCAP_ILA,
+    LWTUNNEL_ENCAP_IP6,
+};
+
+enum lwtunnel_ip_t {
+    LWTUNNEL_IP_UNSPEC,
+    LWTUNNEL_IP_ID,
+    LWTUNNEL_IP_DST,
+    LWTUNNEL_IP_SRC,
+    LWTUNNEL_IP_TTL,
+    LWTUNNEL_IP_TOS,
+    LWTUNNEL_IP_FLAGS,
+};
+
+enum lwtunnel_ip6_t {
+    LWTUNNEL_IP6_UNSPEC,
+    LWTUNNEL_IP6_ID,
+    LWTUNNEL_IP6_DST,
+    LWTUNNEL_IP6_SRC,
+    LWTUNNEL_IP6_HOPLIMIT,
+    LWTUNNEL_IP6_TC,
+    LWTUNNEL_IP6_FLAGS,
+};
+#endif
 
 /* Linux 4.1 added RTA_VIA. */
 #ifndef HAVE_RTA_VIA
@@ -433,6 +471,89 @@ rule_parse(struct ofpbuf *buf, void *change_)
     return ipv4 ? RTNLGRP_IPV4_RULE : RTNLGRP_IPV6_RULE;
 }
 
+/* Parses the nested lightweight tunnel encapsulation attributes in 'encap'
+ * into 'lwt', whose 'encap_type' must already be set.  Encapsulation types
+ * other than LWTUNNEL_ENCAP_IP and LWTUNNEL_ENCAP_IP6 are left with only
+ * 'encap_type' filled in.
+ *
+ * Returns true on success, false on a parse error. */
+static bool
+route_table_parse_lwt_tunnel__(const struct nlattr *encap,
+                               struct route_data_lwt_tunnel *lwt)
+{
+    if (lwt->encap_type == LWTUNNEL_ENCAP_IP) {
+        static const struct nl_policy policy[] = {
+            [LWTUNNEL_IP_ID] = { .type = NL_A_BE64, .optional = true },
+            [LWTUNNEL_IP_DST] = { .type = NL_A_BE32, .optional = true },
+            [LWTUNNEL_IP_SRC] = { .type = NL_A_BE32, .optional = true },
+            [LWTUNNEL_IP_TTL] = { .type = NL_A_U8, .optional = true },
+            [LWTUNNEL_IP_TOS] = { .type = NL_A_U8, .optional = true },
+            [LWTUNNEL_IP_FLAGS] = { .type = NL_A_BE16, .optional = true },
+        };
+        struct nlattr *attrs[ARRAY_SIZE(policy)];
+
+        if (!nl_parse_nested(encap, policy, attrs, ARRAY_SIZE(attrs))) {
+            return false;
+        }
+        if (attrs[LWTUNNEL_IP_ID]) {
+            lwt->id = ntohll(nl_attr_get_be64(attrs[LWTUNNEL_IP_ID]));
+            lwt->id_present = true;
+        }
+        if (attrs[LWTUNNEL_IP_DST]) {
+            in6_addr_set_mapped_ipv4(&lwt->dst,
+                nl_attr_get_be32(attrs[LWTUNNEL_IP_DST]));
+        }
+        if (attrs[LWTUNNEL_IP_SRC]) {
+            in6_addr_set_mapped_ipv4(&lwt->src,
+                nl_attr_get_be32(attrs[LWTUNNEL_IP_SRC]));
+        }
+        if (attrs[LWTUNNEL_IP_TTL]) {
+            lwt->ttl = nl_attr_get_u8(attrs[LWTUNNEL_IP_TTL]);
+        }
+        if (attrs[LWTUNNEL_IP_TOS]) {
+            lwt->tos = nl_attr_get_u8(attrs[LWTUNNEL_IP_TOS]);
+        }
+        if (attrs[LWTUNNEL_IP_FLAGS]) {
+            lwt->flags = ntohs(nl_attr_get_be16(attrs[LWTUNNEL_IP_FLAGS]));
+        }
+    } else if (lwt->encap_type == LWTUNNEL_ENCAP_IP6) {
+        static const struct nl_policy policy[] = {
+            [LWTUNNEL_IP6_ID] = { .type = NL_A_BE64, .optional = true },
+            [LWTUNNEL_IP6_DST] = { .type = NL_A_IPV6, .optional = true },
+            [LWTUNNEL_IP6_SRC] = { .type = NL_A_IPV6, .optional = true },
+            [LWTUNNEL_IP6_HOPLIMIT] = { .type = NL_A_U8, .optional = true },
+            [LWTUNNEL_IP6_TC] = { .type = NL_A_U8, .optional = true },
+            [LWTUNNEL_IP6_FLAGS] = { .type = NL_A_BE16, .optional = true },
+        };
+        struct nlattr *attrs[ARRAY_SIZE(policy)];
+
+        if (!nl_parse_nested(encap, policy, attrs, ARRAY_SIZE(attrs))) {
+            return false;
+        }
+        if (attrs[LWTUNNEL_IP6_ID]) {
+            lwt->id = ntohll(nl_attr_get_be64(attrs[LWTUNNEL_IP6_ID]));
+            lwt->id_present = true;
+        }
+        if (attrs[LWTUNNEL_IP6_DST]) {
+            lwt->dst = nl_attr_get_in6_addr(attrs[LWTUNNEL_IP6_DST]);
+        }
+        if (attrs[LWTUNNEL_IP6_SRC]) {
+            lwt->src = nl_attr_get_in6_addr(attrs[LWTUNNEL_IP6_SRC]);
+        }
+        if (attrs[LWTUNNEL_IP6_HOPLIMIT]) {
+            lwt->ttl = nl_attr_get_u8(attrs[LWTUNNEL_IP6_HOPLIMIT]);
+        }
+        if (attrs[LWTUNNEL_IP6_TC]) {
+            lwt->tos = nl_attr_get_u8(attrs[LWTUNNEL_IP6_TC]);
+        }
+        if (attrs[LWTUNNEL_IP6_FLAGS]) {
+            lwt->flags = ntohs(nl_attr_get_be16(attrs[LWTUNNEL_IP6_FLAGS]));
+        }
+    }
+
+    return true;
+}
+
 /* Returns true if the given route requires nexthop information (output
  * interface, nexthop IP, ...).  Returns false for special route types
  * that don't need this information. */
@@ -471,6 +592,8 @@ route_table_parse__(struct ofpbuf *buf, size_t ofs,
         [RTA_VIA] = { .type = NL_A_RTA_VIA, .optional = true },
         [RTA_MULTIPATH] = { .type = NL_A_NESTED, .optional = true },
         [RTA_NH_ID] = { .type = NL_A_U32, .optional = true },
+        [RTA_ENCAP_TYPE] = { .type = NL_A_U16, .optional = true },
+        [RTA_ENCAP] = { .type = NL_A_NESTED, .optional = true },
     };
 
     static const struct nl_policy policy6[] = {
@@ -484,6 +607,8 @@ route_table_parse__(struct ofpbuf *buf, size_t ofs,
         [RTA_VIA] = { .type = NL_A_RTA_VIA, .optional = true },
         [RTA_MULTIPATH] = { .type = NL_A_NESTED, .optional = true },
         [RTA_NH_ID] = { .type = NL_A_U32, .optional = true },
+        [RTA_ENCAP_TYPE] = { .type = NL_A_U16, .optional = true },
+        [RTA_ENCAP] = { .type = NL_A_NESTED, .optional = true },
     };
 
     struct nlattr *attrs[ARRAY_SIZE(policy)];
@@ -591,6 +716,16 @@ route_table_parse__(struct ofpbuf *buf, size_t ofs,
         }
         if (attrs[RTA_NH_ID]) {
             change->rd.rta_nhid = nl_attr_get_u32(attrs[RTA_NH_ID]);
+        }
+        if (attrs[RTA_ENCAP_TYPE]) {
+            rdnh->lwt.encap_type = nl_attr_get_u16(attrs[RTA_ENCAP_TYPE]);
+            if (attrs[RTA_ENCAP]
+                && !route_table_parse_lwt_tunnel__(attrs[RTA_ENCAP],
+                                                   &rdnh->lwt)) {
+                VLOG_DBG_RL(&rl, "received unparseable lwtunnel encap "
+                                 "attributes");
+                goto error_out;
+            }
         }
         if (attrs[RTA_VIA]) {
             const struct rtvia *rtvia = nl_attr_get(attrs[RTA_VIA]);
