@@ -681,17 +681,19 @@ bfd_should_process_flow(const struct bfd *bfd_, const struct flow *flow,
             return false;
         }
 
-        if (!tp_dst_equals(flow, BFD_DEST_PORT, wc)) {
-            return false;
-        }
-
         bool check_tnl_key;
 
         atomic_read_relaxed(&bfd->check_tnl_key, &check_tnl_key);
         if (check_tnl_key) {
             memset(&wc->masks.tunnel.tun_id, 0xff,
                     sizeof wc->masks.tunnel.tun_id);
-            return flow->tunnel.tun_id == htonll(0);
+            if (flow->tunnel.tun_id != htonll(0)) {
+                return false;
+            }
+        }
+
+        if (!tp_dst_equals(flow, BFD_DEST_PORT, wc)) {
+            return false;
         }
 
         if (bfd->ip_src == htonl(BFD_DEFAULT_SRC_IP)) {
