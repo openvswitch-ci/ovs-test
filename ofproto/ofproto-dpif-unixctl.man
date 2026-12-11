@@ -25,6 +25,17 @@ they are different and considerably simpler flows maintained by the
 datapath module.  If you wish to see the OpenFlow flow entries, use
 \fBovs\-ofctl dump\-flows\fR.
 .
+.IP "\fBupcall/dump\-ukeys\fR [\fIdp\fR]"
+Prints the datapath flows in datapath \fIdp\fR, in the same format as
+\fBdpctl/dump\-flows \-m\fR.  \fIdp\fR may be omitted if only one
+datapath exists.
+.IP
+Unlike \fBdpctl/dump\-flows\fR, this command does not dump the datapath.
+It reads the flow cache that the revalidator threads already maintain,
+so it is much cheaper and is suitable for frequent polling.  The
+statistics are the ones read during the last revalidation round, so a
+flow installed since then shows none yet.
+.
 .IP "\fBdpif/del\-flows \fIdp\fR"
 Deletes all flow entries from datapath \fIdp\fR's flow table and
 underlying datapath implementation (e.g., kernel datapath module).

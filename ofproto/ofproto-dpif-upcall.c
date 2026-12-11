@@ -196,7 +196,26 @@ struct udpif {
                                           conns[n_conns-1] was stored. */
     size_t n_conns;                    /* Number of connections waiting. */
 
+    /* Thread formatting the replies of upcall/dump-ukeys, which the main
+     * thread queues on 'reply_jobs' and sends from 'reply_done'. */
+    pthread_t reply_thread;
+    struct latch reply_exit_latch;
+    struct seq *reply_jobs_seq;        /* Changed when a job is queued. */
+    struct seq *reply_done_seq;        /* Changed when a reply is ready. */
+    uint64_t reply_done_seqno;         /* Main thread only. */
+    struct ovs_mutex reply_mutex;
+    struct ovs_list reply_jobs OVS_GUARDED;
+    struct ovs_list reply_done OVS_GUARDED;
+
     long long int offload_rebalance_time;  /* Time of last offload rebalance */
+};
+
+/* An upcall/dump-ukeys request and its reply. */
+struct reply_job {
+    struct ovs_list list_node;     /* In 'reply_jobs' or 'reply_done'. */
+    struct unixctl_conn *conn;
+    struct hmap portno_names;      /* Port names, from the main thread. */
+    struct ds reply;
 };
 
 enum upcall_type {
@@ -404,6 +423,11 @@ static void upcall_unixctl_resume(struct unixctl_conn *conn, int argc,
 
 static void upcall_unixctl_ofproto_detrace(struct unixctl_conn *, int argc,
                                            const char *argv[], void *aux);
+static void upcall_unixctl_dump_ukeys(struct unixctl_conn *, int argc,
+                                      const char *argv[], void *aux);
+static void *udpif_reply_thread(void *);
+static void reply_job_destroy(struct reply_job *);
+static void udpif_reply_stop(struct udpif *);
 
 static struct udpif_key *ukey_create_from_upcall(struct upcall *,
                                                  struct flow_wildcards *);
@@ -483,6 +507,8 @@ udpif_init(void)
                                  upcall_unixctl_resume, NULL);
         unixctl_command_register("ofproto/detrace", "UFID [pmd=PMD-ID]", 1, 2,
                                  upcall_unixctl_ofproto_detrace, NULL);
+        unixctl_command_register("upcall/dump-ukeys", "[dp]", 0, 1,
+                                 upcall_unixctl_dump_ukeys, NULL);
         ovsthread_once_done(&once);
     }
 }
@@ -504,6 +530,17 @@ udpif_create(struct dpif_backer *backer, struct dpif *dpif)
     atomic_init(&udpif->n_flows, 0);
     atomic_init(&udpif->n_flows_timestamp, LLONG_MIN);
     ovs_mutex_init(&udpif->n_flows_mutex);
+    ovs_mutex_init(&udpif->reply_mutex);
+    latch_init(&udpif->reply_exit_latch);
+    udpif->reply_jobs_seq = seq_create();
+    udpif->reply_done_seq = seq_create();
+    udpif->reply_done_seqno = seq_read(udpif->reply_done_seq);
+    ovs_mutex_lock(&udpif->reply_mutex);
+    ovs_list_init(&udpif->reply_jobs);
+    ovs_list_init(&udpif->reply_done);
+    ovs_mutex_unlock(&udpif->reply_mutex);
+    udpif->reply_thread = ovs_thread_create("reply", udpif_reply_thread,
+                                            udpif);
     udpif->ukeys = xmalloc(N_UMAPS * sizeof *udpif->ukeys);
     for (int i = 0; i < N_UMAPS; i++) {
         cmap_init(&udpif->ukeys[i].cmap);
@@ -519,6 +556,8 @@ udpif_create(struct dpif_backer *backer, struct dpif *dpif)
 void
 udpif_run(struct udpif *udpif)
 {
+    uint64_t done_seqno;
+
     if (udpif->conns && udpif->conn_seq != seq_read(udpif->dump_seq)) {
         int i;
 
@@ -529,12 +568,34 @@ udpif_run(struct udpif *udpif)
         udpif->conns = NULL;
         udpif->n_conns = 0;
     }
+
+    done_seqno = seq_read(udpif->reply_done_seq);
+    if (done_seqno != udpif->reply_done_seqno) {
+        struct ovs_list replies = OVS_LIST_INITIALIZER(&replies);
+        struct reply_job *job;
+
+        udpif->reply_done_seqno = done_seqno;
+        ovs_mutex_lock(&udpif->reply_mutex);
+        ovs_list_push_back_all(&replies, &udpif->reply_done);
+        ovs_mutex_unlock(&udpif->reply_mutex);
+        LIST_FOR_EACH_POP (job, list_node, &replies) {
+            unixctl_command_reply(job->conn, ds_cstr(&job->reply));
+            reply_job_destroy(job);
+        }
+    }
+}
+
+void
+udpif_wait(struct udpif *udpif)
+{
+    seq_wait(udpif->reply_done_seq, udpif->reply_done_seqno);
 }
 
 void
 udpif_destroy(struct udpif *udpif)
 {
     udpif_stop_threads(udpif, false);
+    udpif_reply_stop(udpif);
 
     dpif_register_dp_purge_cb(udpif->dpif, NULL, udpif);
     dpif_register_upcall_cb(udpif->dpif, NULL, udpif);
@@ -550,6 +611,11 @@ udpif_destroy(struct udpif *udpif)
     }
     free(udpif->ukeys);
     udpif->ukeys = NULL;
+
+    ovs_mutex_destroy(&udpif->reply_mutex);
+    latch_destroy(&udpif->reply_exit_latch);
+    seq_destroy(udpif->reply_jobs_seq);
+    seq_destroy(udpif->reply_done_seq);
 
     ovs_list_remove(&udpif->list_node);
     latch_destroy(&udpif->exit_latch);
@@ -3482,6 +3548,287 @@ upcall_unixctl_ofproto_detrace(struct unixctl_conn *conn, int argc,
     }
     unixctl_command_reply(conn, ds_cstr(&ds));
     ds_destroy(&ds);
+}
+
+/* Appends statistics, offload state and datapath layer in the format of
+ * "dpctl/dump-flows -m". */
+static void
+format_flow_stats(struct ds *ds, const struct dpif_flow_stats *stats,
+                  const char *dp_layer, bool offloaded)
+{
+    dpif_flow_stats_format(stats, ds);
+    if (offloaded) {
+        if (dp_layer && !strcmp(dp_layer, "ovs")) {
+            ds_put_cstr(ds, ", offloaded:partial");
+        } else {
+            ds_put_cstr(ds, ", offloaded:yes");
+        }
+    }
+    if (dp_layer) {
+        ds_put_format(ds, ", dp:%s", dp_layer);
+    }
+}
+
+/* Appends a flow and a new line in the format of "dpctl/dump-flows -m". */
+static void
+format_flow(struct ds *ds, const ovs_u128 *ufid, bool ufid_present,
+            const struct nlattr *key, size_t key_len,
+            const struct nlattr *mask, size_t mask_len,
+            const struct nlattr *actions, size_t actions_len,
+            const struct dpif_flow_stats *stats, const char *dp_layer,
+            bool offloaded, const struct hmap *portno_names)
+{
+    if (ufid_present) {
+        odp_format_ufid(ufid, ds);
+        ds_put_cstr(ds, ", ");
+    }
+    odp_flow_format(key, key_len, mask, mask_len, portno_names, ds, true,
+                    false);
+    ds_put_cstr(ds, ", ");
+    format_flow_stats(ds, stats, dp_layer, offloaded);
+    ds_put_cstr(ds, ", actions:");
+    format_odp_actions(ds, actions, actions_len, portno_names);
+    ds_put_char(ds, '\n');
+}
+
+/* The guarded members of a ukey that upcall/dump-ukeys prints. */
+struct ukey_snapshot {
+    enum ukey_state state;
+    struct dpif_flow_stats stats;
+    const char *dp_layer;
+    bool offloaded;
+};
+
+static void
+ukey_snapshot(struct udpif_key *ukey, struct ukey_snapshot *snap)
+    OVS_EXCLUDED(ukey->mutex)
+{
+    ovs_mutex_lock(&ukey->mutex);
+    snap->state = ukey->state;
+    snap->stats = ukey->stats;
+    snap->dp_layer = ukey->dp_layer;
+    snap->offloaded = ukey->offloaded;
+    ovs_mutex_unlock(&ukey->mutex);
+
+    /* udpif_update_used() stores the ukey creation time as 'used' for flows
+     * that never matched a packet in the datapath.  Report those as never
+     * used, like the datapath does. */
+    if (!snap->stats.n_packets) {
+        snap->stats.used = 0;
+    }
+}
+
+static void
+ukey_format(struct ds *ds, struct udpif_key *ukey,
+            const struct ukey_snapshot *snap,
+            const struct hmap *portno_names)
+{
+    const struct nlattr *actions;
+    size_t actions_len;
+
+    ukey_get_actions(ukey, &actions, &actions_len);
+    format_flow(ds, &ukey->ufid, ukey->ufid_present, ukey->key,
+                ukey->key_len, ukey->mask, ukey->mask_len, actions,
+                actions_len, &snap->stats, snap->dp_layer, snap->offloaded,
+                portno_names);
+}
+
+/* Stores the ukeys of 'umap' in '*ukeys' and returns how many there are.
+ * Iterating a cmap while another thread inserts into it may skip or repeat
+ * nodes, so this holds the mutex that handlers take to insert, but only to
+ * copy the pointers.  The ukeys stay valid until the caller quiesces. */
+static size_t
+umap_collect(struct umap *umap, struct udpif_key ***ukeys, size_t *allocated)
+    OVS_EXCLUDED(umap->mutex)
+{
+    struct udpif_key *ukey;
+    size_t n = 0;
+
+    /* Handlers may insert between the count and the walk, so the array may
+     * still have to grow under the mutex, but only rarely. */
+    while (cmap_count(&umap->cmap) > *allocated) {
+        *ukeys = x2nrealloc(*ukeys, allocated, sizeof **ukeys);
+    }
+    ovs_mutex_lock(&umap->mutex);
+    CMAP_FOR_EACH (ukey, cmap_node, &umap->cmap) {
+        if (n >= *allocated) {
+            *ukeys = x2nrealloc(*ukeys, allocated, sizeof **ukeys);
+        }
+        (*ukeys)[n++] = ukey;
+    }
+    ovs_mutex_unlock(&umap->mutex);
+    return n;
+}
+
+/* Returns the udpif named 'dp_name', or the only one if 'dp_name' is NULL,
+ * or NULL after replying to 'conn' with an error. */
+static struct udpif *
+upcall_unixctl_find_udpif(struct unixctl_conn *conn, const char *dp_name)
+{
+    struct udpif *udpif;
+
+    if (dp_name) {
+        LIST_FOR_EACH (udpif, list_node, &all_udpifs) {
+            if (!strcmp(dp_name, dpif_name(udpif->dpif))
+                || !strcmp(dp_name, dpif_base_name(udpif->dpif))) {
+                return udpif;
+            }
+        }
+        unixctl_command_reply_error(conn, "no such datapath");
+        return NULL;
+    }
+    if (ovs_list_is_singleton(&all_udpifs)) {
+        return OBJECT_CONTAINING(ovs_list_front(&all_udpifs), udpif,
+                                 list_node);
+    }
+    unixctl_command_reply_error(conn, ovs_list_is_empty(&all_udpifs)
+                                      ? "no datapaths exist"
+                                      : "multiple datapaths, specify one");
+    return NULL;
+}
+
+static void
+udpif_portno_names_init(struct udpif *udpif, struct hmap *portno_names)
+{
+    struct dpif_port_dump port_dump;
+    struct dpif_port dpif_port;
+
+    hmap_init(portno_names);
+    DPIF_PORT_FOR_EACH (&dpif_port, &port_dump, udpif->dpif) {
+        odp_portno_names_set(portno_names, dpif_port.port_no,
+                             dpif_port.name);
+    }
+}
+
+static void
+udpif_portno_names_destroy(struct hmap *portno_names)
+{
+    odp_portno_names_destroy(portno_names);
+    hmap_destroy(portno_names);
+}
+
+/* Prints the datapath flows known to the revalidators, in the format of
+ * "dpctl/dump-flows -m", without dumping the datapath.  The reply thread
+ * formats the reply, which can be large, and udpif_run() sends it. */
+static void
+upcall_unixctl_dump_ukeys(struct unixctl_conn *conn, int argc,
+                          const char *argv[], void *aux OVS_UNUSED)
+{
+    struct reply_job *job;
+    struct udpif *udpif;
+
+    udpif = upcall_unixctl_find_udpif(conn, argc > 1 ? argv[1] : NULL);
+    if (!udpif) {
+        return;
+    }
+
+    job = xzalloc(sizeof *job);
+    job->conn = conn;
+    udpif_portno_names_init(udpif, &job->portno_names);
+    ds_init(&job->reply);
+
+    ovs_mutex_lock(&udpif->reply_mutex);
+    ovs_list_push_back(&udpif->reply_jobs, &job->list_node);
+    ovs_mutex_unlock(&udpif->reply_mutex);
+    seq_change(udpif->reply_jobs_seq);
+}
+
+static void
+dump_ukeys_format(struct udpif *udpif, struct ds *ds,
+                  const struct hmap *portno_names)
+{
+    unsigned int pmd_id = PMD_ID_NULL;
+    struct udpif_key **ukeys = NULL;
+    size_t allocated = 0;
+
+    for (size_t i = 0; i < N_UMAPS; i++) {
+        size_t n = umap_collect(&udpif->ukeys[i], &ukeys, &allocated);
+
+        for (size_t j = 0; j < n; j++) {
+            struct udpif_key *ukey = ukeys[j];
+            struct ukey_snapshot snap;
+
+            ukey_snapshot(ukey, &snap);
+            if (snap.state != UKEY_OPERATIONAL) {
+                continue;
+            }
+
+            /* Same separator as "dpctl/dump-flows", but ukeys are not
+             * grouped by PMD, so it may repeat. */
+            if (ukey->pmd_id != pmd_id) {
+                if (ukey->pmd_id == NON_PMD_CORE_ID) {
+                    ds_put_cstr(ds, "flow-dump from the main thread:\n");
+                } else {
+                    ds_put_format(ds, "flow-dump from pmd on cpu core: %u\n",
+                                  ukey->pmd_id);
+                }
+                pmd_id = ukey->pmd_id;
+            }
+            ukey_format(ds, ukey, &snap, portno_names);
+        }
+
+        ovsrcu_quiesce();
+    }
+    free(ukeys);
+}
+
+static void
+reply_job_destroy(struct reply_job *job)
+{
+    ds_destroy(&job->reply);
+    udpif_portno_names_destroy(&job->portno_names);
+    free(job);
+}
+
+static void *
+udpif_reply_thread(void *udpif_)
+{
+    struct udpif *udpif = udpif_;
+
+    while (!latch_is_set(&udpif->reply_exit_latch)) {
+        uint64_t jobs_seqno = seq_read(udpif->reply_jobs_seq);
+        struct reply_job *job = NULL;
+
+        ovs_mutex_lock(&udpif->reply_mutex);
+        if (!ovs_list_is_empty(&udpif->reply_jobs)) {
+            job = CONTAINER_OF(ovs_list_pop_front(&udpif->reply_jobs),
+                               struct reply_job, list_node);
+        }
+        ovs_mutex_unlock(&udpif->reply_mutex);
+
+        if (job) {
+            dump_ukeys_format(udpif, &job->reply, &job->portno_names);
+            ovs_mutex_lock(&udpif->reply_mutex);
+            ovs_list_push_back(&udpif->reply_done, &job->list_node);
+            ovs_mutex_unlock(&udpif->reply_mutex);
+            seq_change(udpif->reply_done_seq);
+            continue;
+        }
+        seq_wait(udpif->reply_jobs_seq, jobs_seqno);
+        latch_wait(&udpif->reply_exit_latch);
+        poll_block();
+    }
+    return NULL;
+}
+
+/* Stops the reply thread and fails the requests it has not answered. */
+static void
+udpif_reply_stop(struct udpif *udpif)
+{
+    struct ovs_list jobs = OVS_LIST_INITIALIZER(&jobs);
+    struct reply_job *job;
+
+    latch_set(&udpif->reply_exit_latch);
+    xpthread_join(udpif->reply_thread, NULL);
+
+    ovs_mutex_lock(&udpif->reply_mutex);
+    ovs_list_push_back_all(&jobs, &udpif->reply_jobs);
+    ovs_list_push_back_all(&jobs, &udpif->reply_done);
+    ovs_mutex_unlock(&udpif->reply_mutex);
+    LIST_FOR_EACH_POP (job, list_node, &jobs) {
+        unixctl_command_reply_error(job->conn, "datapath destroyed");
+        reply_job_destroy(job);
+    }
 }
 
 

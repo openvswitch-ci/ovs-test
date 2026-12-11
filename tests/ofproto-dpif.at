@@ -8180,6 +8180,101 @@ Datapath actions: drop
 OVS_VSWITCHD_STOP
 AT_CLEANUP
 
+AT_SETUP([ofproto-dpif - upcall/dump-ukeys])
+OVS_VSWITCHD_START([dnl
+    set Open_vSwitch . other_config:max-idle=10000 \
+    -- add-port br0 p1 -- set Interface p1 type=dummy ofport_request=1 \
+    -- add-port br0 p2 -- set Interface p2 type=dummy ofport_request=2])
+AT_CHECK([ovs-ofctl add-flow br0 'ip,nw_dst=192.168.0.2,actions=output:2'])
+
+dnl No flows yet.
+AT_CHECK([ovs-appctl upcall/dump-ukeys], [0], [])
+
+for i in 1 2 3; do
+    AT_CHECK([ovs-appctl netdev-dummy/receive p1 'in_port(1),eth(src=50:54:00:00:00:05,dst=50:54:00:00:00:07),eth_type(0x0800),ipv4(src=192.168.0.1,dst=192.168.0.2,proto=1,tos=0,ttl=64,frag=no),icmp(type=8,code=0)'])
+done
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'in_port(1),eth(src=50:54:00:00:00:05,dst=50:54:00:00:00:07),eth_type(0x0800),ipv4(src=192.168.0.1,dst=192.168.0.3,proto=1,tos=0,ttl=64,frag=no),icmp(type=8,code=0)'])
+AT_CHECK([ovs-appctl revalidator/wait])
+AT_CHECK([ovs-appctl revalidator/wait])
+
+dnl The ukey dump must match the datapath dump, apart from the
+dnl userspace-only dp-extra-info attribute.
+AT_CHECK([ovs-appctl dpctl/dump-flows -m | sed 's/, dp-extra-info.*//' \
+          | strip_used | sort > dpctl.txt])
+AT_CHECK([ovs-appctl upcall/dump-ukeys | strip_used | sort > ukeys.txt])
+AT_CHECK([diff dpctl.txt ukeys.txt])
+
+AT_CHECK([sed 's/^ufid:[[-0-9a-f]]*, //' ukeys.txt | sort], [0], [dnl
+flow-dump from the main thread:
+recirc_id(0),dp_hash(0/0),skb_priority(0/0),in_port(p1),skb_mark(0/0),ct_state(0/0),ct_zone(0/0),ct_mark(0/0),ct_label(0/0),packet_type(ns=0,id=0),eth(src=50:54:00:00:00:05/00:00:00:00:00:00,dst=50:54:00:00:00:07/00:00:00:00:00:00),eth_type(0x0800),ipv4(src=192.168.0.1/0.0.0.0,dst=192.168.0.2,proto=1/0,tos=0/0,ttl=64/0,frag=no),icmp(type=8/0,code=0/0), packets:2, bytes:212, used:0.0s, dp:ovs, actions:p2
+recirc_id(0),dp_hash(0/0),skb_priority(0/0),in_port(p1),skb_mark(0/0),ct_state(0/0),ct_zone(0/0),ct_mark(0/0),ct_label(0/0),packet_type(ns=0,id=0),eth(src=50:54:00:00:00:05/00:00:00:00:00:00,dst=50:54:00:00:00:07/00:00:00:00:00:00),eth_type(0x0800),ipv4(src=192.168.0.1/0.0.0.0,dst=192.168.0.3,proto=1/0,tos=0/0,ttl=64/0,frag=no),icmp(type=8/0,code=0/0), packets:0, bytes:0, used:never, dp:ovs, actions:drop
+])
+
+AT_CHECK([ovs-appctl upcall/dump-ukeys dummy@ovs-dummy | strip_used | sort],
+         [0], [stdout])
+AT_CHECK([diff stdout ukeys.txt])
+AT_CHECK([ovs-appctl upcall/dump-ukeys ovs-dummy | strip_used | sort],
+         [0], [stdout])
+AT_CHECK([diff stdout ukeys.txt])
+
+AT_CHECK([ovs-appctl upcall/dump-ukeys nonexistent], [2], [], [dnl
+no such datapath
+ovs-appctl: ovs-vswitchd: server returned an error
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([ofproto-dpif - upcall/dump-ukeys at scale])
+OVS_VSWITCHD_START([dnl
+    set Open_vSwitch . other_config:max-idle=3600000 \
+    -- add-port br0 p1 -- set Interface p1 type=dummy ofport_request=1 \
+    -- add-port br0 p2 -- set Interface p2 type=dummy ofport_request=2])
+AT_CHECK([ovs-ofctl add-flow br0 'priority=0,actions=output:2'])
+AT_CHECK([ovs-appctl upcall/set-flow-limit 100000], [0], [dnl
+set flow_limit to 100000
+])
+
+dnl Install 20000 exact-match datapath flows in one go; the revalidators
+dnl adopt them as ukeys spread over every umap.
+AT_CHECK([awk 'BEGIN {
+    for (i = 0; i < 20000; i++) {
+        printf "in_port(1),packet_type(ns=0,id=0)," \
+               "eth(src=50:54:00:00:00:05,dst=50:54:00:00:00:07)," \
+               "eth_type(0x0800),ipv4(src=192.168.0.1,dst=10.%d.%d.%d," \
+               "proto=1,tos=0,ttl=64,frag=no),icmp(type=8,code=0) 2\n", \
+               int(i / 65536) % 256, int(i / 256) % 256, i % 256
+    }
+}' > flows.txt])
+AT_CHECK([ovs-appctl dpctl/add-flows flows.txt], [0], [dnl
+])
+AT_CHECK([ovs-appctl revalidator/wait])
+AT_CHECK([ovs-appctl revalidator/wait])
+
+AT_CHECK([ovs-appctl dpctl/dump-flows -m | sed 's/, dp-extra-info.*//' \
+          | strip_used | sort > dpctl.txt])
+AT_CHECK([ovs-appctl upcall/dump-ukeys | strip_used | sort > ukeys.txt])
+AT_CHECK([diff dpctl.txt ukeys.txt])
+AT_CHECK([grep -c '^ufid:' ukeys.txt], [0], [20000
+])
+
+dnl Revalidation completes while dumps are in flight, and the flows survive.
+for i in 1 2 3; do
+    ovs-appctl upcall/dump-ukeys > dump$i.txt &
+done
+AT_CHECK([ovs-appctl revalidator/wait])
+AT_CHECK([ovs-appctl revalidator/wait])
+wait
+for i in 1 2 3; do
+    AT_CHECK([grep -c '^ufid:' dump$i.txt], [0], [20000
+])
+done
+AT_CHECK([ovs-appctl upcall/dump-ukeys | strip_used | sort > ukeys2.txt])
+AT_CHECK([diff ukeys.txt ukeys2.txt])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
 AT_SETUP([ofproto-dpif - ofproto/trace-packet-out])
 OVS_VSWITCHD_START
 add_of_ports br0 1 2 3
