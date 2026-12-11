@@ -36,6 +36,32 @@ so it is much cheaper and is suitable for frequent polling.  The
 statistics are the ones read during the last revalidation round, so a
 flow installed since then shows none yet.
 .
+.IP "\fBupcall/watch\-ukeys\fR [\fBclient=\fIname\fR] [\fIdp\fR]"
+Like \fBupcall/dump\-ukeys\fR, but prints only the flows of datapath
+\fIdp\fR added or changed since the previous reply.  The lines start
+with:
+.RS
+.IP "\fBresync\fR"
+The reply is a full snapshot: forget all flows.
+.IP "\fBnew\fR"
+A flow, in the format of \fBdpctl/dump\-flows \-m\fR.
+.IP "\fBmod\fR"
+The ufid and new statistics of a flow reported before.
+.RE
+.IP
+A request for the revalidation round in progress waits until the round
+ends, so calling this command in a loop returns one reply per round.
+Flows deleted from the datapath are not reported.
+.IP
+The datapath remembers one watcher, by the \fBclient\fR name of its
+last request (empty by default), until it has not asked for three times
+the \fBmax\-idle\fR flow lifetime (30 seconds by default).
+The first request of a watcher is a resync.  Meanwhile a request with
+another name fails, so that an operator cannot take rounds from a
+collector; \fBupcall/dump\-ukeys\fR is always safe to use.  A reply
+the watcher failed to read is not sent again: it must then resync with
+\fBupcall/dump\-ukeys\fR.
+.
 .IP "\fBdpif/del\-flows \fIdp\fR"
 Deletes all flow entries from datapath \fIdp\fR's flow table and
 underlying datapath implementation (e.g., kernel datapath module).

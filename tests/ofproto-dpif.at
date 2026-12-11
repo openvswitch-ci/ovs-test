@@ -8275,6 +8275,86 @@ AT_CHECK([diff ukeys.txt ukeys2.txt])
 OVS_VSWITCHD_STOP
 AT_CLEANUP
 
+AT_SETUP([ofproto-dpif - upcall/watch-ukeys])
+OVS_VSWITCHD_START([dnl
+    set Open_vSwitch . other_config:max-idle=10000 \
+    -- add-port br0 p1 -- set Interface p1 type=dummy ofport_request=1 \
+    -- add-port br0 p2 -- set Interface p2 type=dummy ofport_request=2])
+AT_CHECK([ovs-ofctl add-flow br0 'ip,nw_dst=192.168.0.2,actions=output:2'])
+
+dnl send DST: one ICMP packet from p1 to DST.
+send () {
+    ovs-appctl netdev-dummy/receive p1 "in_port(1),eth(src=50:54:00:00:00:05,dst=50:54:00:00:00:07),eth_type(0x0800),ipv4(src=192.168.0.1,dst=$1,proto=1,tos=0,ttl=64,frag=no),icmp(type=8,code=0)"
+}
+
+dnl rounds: let two revalidation rounds end, so that everything sent before
+dnl was dumped in a round that has ended.
+rounds () {
+    ovs-appctl revalidator/wait && ovs-appctl revalidator/wait
+}
+
+dnl watch [[client=NAME]]: one watch request.  Prints the reply as
+dnl "OP DST PACKETS [[full]]" lines, sorted.  A "mod" line carries only a
+dnl ufid and gets its DST from earlier replies.
+watch () {
+    ovs-appctl upcall/watch-ukeys $1 > reply || return 1
+    sed -n -E 's/^new (pmd:[[0-9a-z]]+, )?ufid:([[-0-9a-f]]+), .*,dst=([[0-9.]]+)(\/[[0-9.]]+)?,proto.*/\2 \3/p' reply >> ufids
+    awk 'BEGIN { while ((getline l < "ufids") > 0) { split(l, a, " "); k = a[[1]]; m[[k]] = a[[2]] } }
+         /^seq:/ { next }
+         /^resync$/ { print "resync"; next }
+         { match($0, /ufid:[[-0-9a-f]]+/); u = substr($0, RSTART + 5, RLENGTH - 5)
+           match($0, /packets:[[0-9]]+/); p = substr($0, RSTART + 8, RLENGTH - 8)
+           print $1, m[[u]], p, ($0 ~ /actions:/ ? "full" : "") }' reply | sed 's/ *$//' | sort
+}
+touch ufids
+
+dnl The first request is a resync, empty so far.
+AT_CHECK([watch], [0], [resync
+])
+
+dnl New flows.
+AT_CHECK([send 192.168.0.2 && send 192.168.0.3 && rounds], [0], [ignore])
+AT_CHECK([watch], [0], [dnl
+new 192.168.0.2 0 full
+new 192.168.0.3 0 full
+])
+
+dnl New statistics.  The first packet of a flow goes through the upcall and
+dnl is not counted by the datapath.
+AT_CHECK([send 192.168.0.2 && send 192.168.0.2 && rounds], [0], [ignore])
+AT_CHECK([watch], [0], [dnl
+mod 192.168.0.2 2
+])
+
+dnl Nothing changed: a request for an ended round answers with no flows.
+AT_CHECK([rounds], [0], [ignore])
+AT_CHECK([watch], [0], [])
+
+dnl Another client is refused while the watcher is active, and the
+dnl watcher loses nothing.
+AT_CHECK([send 192.168.0.4 && rounds], [0], [ignore])
+AT_CHECK([ovs-appctl upcall/watch-ukeys client=operator], [2], [], [dnl
+datapath watched by client "", use upcall/dump-ukeys for a snapshot
+ovs-appctl: ovs-vswitchd: server returned an error
+])
+AT_CHECK([watch], [0], [dnl
+new 192.168.0.4 0 full
+])
+
+dnl After three flow lifetimes of silence the watcher is forgotten: another
+dnl client takes over with a resync, of a table that max-idle has emptied.
+AT_CHECK([ovs-appctl time/warp 31000], [0], [ignore])
+AT_CHECK([rounds], [0], [ignore])
+AT_CHECK([watch client=operator], [0], [resync
+])
+AT_CHECK([ovs-appctl upcall/watch-ukeys], [2], [], [dnl
+datapath watched by client "operator", use upcall/dump-ukeys for a snapshot
+ovs-appctl: ovs-vswitchd: server returned an error
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
 AT_SETUP([ofproto-dpif - ofproto/trace-packet-out])
 OVS_VSWITCHD_START
 add_of_ports br0 1 2 3
