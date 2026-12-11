@@ -8298,7 +8298,7 @@ dnl "OP DST PACKETS [[full]]" lines, sorted.  A "mod" line carries only a
 dnl ufid and gets its DST from earlier replies.
 watch () {
     ovs-appctl upcall/watch-ukeys $1 > reply || return 1
-    sed -n -E 's/^new (pmd:[[0-9a-z]]+, )?ufid:([[-0-9a-f]]+), .*,dst=([[0-9.]]+)(\/[[0-9.]]+)?,proto.*/\2 \3/p' reply >> ufids
+    sed -n -E 's/^(new|del) (pmd:[[0-9a-z]]+, )?ufid:([[-0-9a-f]]+), .*,dst=([[0-9.]]+)(\/[[0-9.]]+)?,proto.*/\3 \4/p' reply >> ufids
     awk 'BEGIN { while ((getline l < "ufids") > 0) { split(l, a, " "); k = a[[1]]; m[[k]] = a[[2]] } }
          /^seq:/ { next }
          /^resync$/ { print "resync"; next }
@@ -8330,6 +8330,16 @@ dnl Nothing changed: a request for an ended round answers with no flows.
 AT_CHECK([rounds], [0], [ignore])
 AT_CHECK([watch], [0], [])
 
+dnl Deleted flows come in full with their final statistics, also one
+dnl created and deleted between two requests.
+AT_CHECK([send 192.168.0.4 && rounds], [0], [ignore])
+AT_CHECK([ovs-appctl revalidator/purge && rounds], [0], [ignore])
+AT_CHECK([watch], [0], [dnl
+del 192.168.0.2 2 full
+del 192.168.0.3 0 full
+del 192.168.0.4 0 full
+])
+
 dnl Another client is refused while the watcher is active, and the
 dnl watcher loses nothing.
 AT_CHECK([send 192.168.0.4 && rounds], [0], [ignore])
@@ -8353,6 +8363,46 @@ ovs-appctl: ovs-vswitchd: server returned an error
 ])
 
 OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([ofproto-dpif - upcall/watch-ukeys overflow])
+OVS_VSWITCHD_START([dnl
+    set Open_vSwitch . other_config:max-idle=3600000 \
+    -- set Open_vSwitch . other_config:flow-limit=1000 \
+    -- add-port br0 p1 -- set Interface p1 type=dummy ofport_request=1 \
+    -- add-port br0 p2 -- set Interface p2 type=dummy ofport_request=2])
+AT_CHECK([ovs-ofctl add-flow br0 'priority=0,actions=output:2'])
+AT_CHECK([ovs-appctl upcall/watch-ukeys], [0], [resync
+])
+
+dnl 12000 flows over twice the flow limit make the revalidators delete flows
+dnl until fewer than the limit remain, more than the log of 10000 holds: the
+dnl watcher gets a resync of what remains instead of the deletions.
+AT_CHECK([awk 'BEGIN {
+    for (i = 0; i < 12000; i++) {
+        printf "in_port(1),packet_type(ns=0,id=0)," \
+               "eth(src=50:54:00:00:00:05,dst=50:54:00:00:00:07)," \
+               "eth_type(0x0800),ipv4(src=192.168.0.1,dst=10.%d.%d.%d," \
+               "proto=1,tos=0,ttl=64,frag=no),icmp(type=8,code=0) 2\n", \
+               int(i / 65536) % 256, int(i / 256) % 256, i % 256
+    }
+}' > flows.txt])
+AT_CHECK([ovs-appctl dpctl/add-flows flows.txt], [0], [dnl
+])
+OVS_WAIT_UNTIL([test $(ovs-appctl dpctl/dump-flows | grep -c '^recirc') -lt 1000])
+AT_CHECK([ovs-appctl revalidator/wait])
+AT_CHECK([ovs-appctl revalidator/wait])
+AT_CHECK([ovs-appctl upcall/watch-ukeys > reply])
+AT_CHECK([head -1 reply], [0], [resync
+])
+AT_CHECK([grep -c '^del' reply], [1], [0
+])
+AT_CHECK([test $(grep -c '^new' reply) -eq \
+          $(ovs-appctl dpctl/dump-flows | grep -c '^recirc')])
+AT_CHECK([ovs-appctl coverage/read-counter upcall_watch_overflow], [0], [1
+])
+
+OVS_VSWITCHD_STOP(["/Starting to delete flows unconditionally/d"])
 AT_CLEANUP
 
 AT_SETUP([ofproto-dpif - ofproto/trace-packet-out])

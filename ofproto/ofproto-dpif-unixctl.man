@@ -47,11 +47,16 @@ The reply is a full snapshot: forget all flows.
 A flow, in the format of \fBdpctl/dump\-flows \-m\fR.
 .IP "\fBmod\fR"
 The ufid and new statistics of a flow reported before.
+.IP "\fBdel\fR"
+A flow deleted from the datapath, in full, with its final statistics.
 .RE
 .IP
 A request for the revalidation round in progress waits until the round
-ends, so calling this command in a loop returns one reply per round.
-Flows deleted from the datapath are not reported.
+ends, so calling this command in a loop returns one reply per round, and
+deleted flows are reported with their final statistics however short
+their life.  A flow deleted and installed again keeps its ufid, so
+\fBdel\fR lines come first in a reply and must be applied in order;
+treat \fBdel\fR as the removal of a flow that may be unknown.
 .IP
 The datapath remembers one watcher, by the \fBclient\fR name of its
 last request (empty by default), until it has not asked for three times
@@ -60,7 +65,10 @@ The first request of a watcher is a resync.  Meanwhile a request with
 another name fails, so that an operator cannot take rounds from a
 collector; \fBupcall/dump\-ukeys\fR is always safe to use.  A reply
 the watcher failed to read is not sent again: it must then resync with
-\fBupcall/dump\-ukeys\fR.
+\fBupcall/dump\-ukeys\fR.  Deleted flows are kept only while the
+watcher is active and up to twice \fBflow\-limit\fR of them, at least
+10000: past that they are dropped, counted in
+\fBupcall_watch_overflow\fR, and the next reply is a resync.
 .
 .IP "\fBdpif/del\-flows \fIdp\fR"
 Deletes all flow entries from datapath \fIdp\fR's flow table and
