@@ -3,6 +3,9 @@ Post-v4.0.0
    - ovs-appctl:
      * Added JSON output support (--format json) for 'fdb/stats-show',
        'upcall/show', 'dpif-netdev/pmd-sleep-show'.
+     * Added 'upcall/dump-ukeys' command that prints the datapath flows
+       known to the revalidators in 'dpctl/dump-flows -m' format, without
+       dumping the datapath.
    - Userspace datapath:
      * IP fragments rejected during reassembly are now dropped instead of
        being sent to the flow pipeline with ct_state=invalid.  RFC 791

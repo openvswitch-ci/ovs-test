@@ -32,6 +32,7 @@ struct simap;
 void udpif_init(void);
 struct udpif *udpif_create(struct dpif_backer *, struct dpif *);
 void udpif_run(struct udpif *udpif);
+void udpif_wait(struct udpif *udpif);
 void udpif_set_threads(struct udpif *, uint32_t n_handlers,
                        uint32_t n_revalidators);
 void udpif_destroy(struct udpif *);
