@@ -113,9 +113,15 @@ static struct vlog_rate_limit rl = VLOG_RATE_LIMIT_INIT(1, 5);
 static struct vlog_rate_limit dbg_rl = VLOG_RATE_LIMIT_INIT(60, 60);
 
 static struct tnl_port *tnl_find(const struct flow *) OVS_REQ_RDLOCK(rwlock);
+static struct tnl_port *tnl_find__(const struct flow *, bool ignore_key)
+    OVS_REQ_RDLOCK(rwlock);
 static struct tnl_port *tnl_find_exact(struct tnl_match *, struct hmap *)
     OVS_REQ_RDLOCK(rwlock);
 static struct tnl_port *tnl_find_ofport(const struct ofport_dpif *)
+    OVS_REQ_RDLOCK(rwlock);
+static void tnl_port_egress_from_cfg(const struct tnl_port *,
+                                     const struct in6_addr *local,
+                                     uint32_t *mark, struct in6_addr *src)
     OVS_REQ_RDLOCK(rwlock);
 
 static uint32_t tnl_hash(struct tnl_match *);
@@ -548,11 +554,75 @@ tnl_find_exact(struct tnl_match *match, struct hmap *map)
     return NULL;
 }
 
-/* Returns the tnl_port that is the best match for the tunnel data in 'flow',
- * or NULL if no tnl_port matches 'flow'. */
-static struct tnl_port *
-tnl_find(const struct flow *flow) OVS_REQ_RDLOCK(rwlock)
+/* Fill '*mark' and '*src' as tnl_port_send() plus native_tunnel_output()
+ * would.  '*mark' is options:egress_pkt_mark, or 0 if unset: native
+ * output then keeps the overlay flow's pkt_mark, which snoop does not
+ * have.  '*src' is configured local_ip, outer dst if local_ip=flow,
+ * else unset. */
+static void
+tnl_port_egress_from_cfg(const struct tnl_port *tnl_port,
+                         const struct in6_addr *local,
+                         uint32_t *mark, struct in6_addr *src)
+    OVS_REQ_RDLOCK(rwlock)
 {
+    const struct netdev_tunnel_config *cfg;
+
+    cfg = netdev_get_tunnel_config(tnl_port->netdev);
+    ovs_assert(cfg);
+
+    *mark = cfg->set_egress_pkt_mark ? cfg->egress_pkt_mark : 0;
+    *src = cfg->ip_src_flow ? *local : tnl_port->match.ipv6_src;
+}
+
+/* Like tnl_find_exact(), but ignore in_key.  If several ports match and
+ * they disagree on mark or src, set '*conflict' and return NULL. */
+static struct tnl_port *
+tnl_find_ignore_key(const struct tnl_match *match, struct hmap *map,
+                    const struct in6_addr *local, bool *conflict)
+    OVS_REQ_RDLOCK(rwlock)
+{
+    struct tnl_port *tnl_port;
+    struct tnl_port *found = NULL;
+    struct in6_addr found_src;
+    uint32_t found_mark;
+
+    *conflict = false;
+    if (!map) {
+        return NULL;
+    }
+
+    HMAP_FOR_EACH (tnl_port, match_node, map) {
+        struct tnl_match m = *match;
+        struct in6_addr src;
+        uint32_t mark;
+
+        m.in_key = tnl_port->match.in_key;
+        if (memcmp(&m, &tnl_port->match, sizeof m)) {
+            continue;
+        }
+
+        tnl_port_egress_from_cfg(tnl_port, local, &mark, &src);
+        if (!found) {
+            found = tnl_port;
+            found_mark = mark;
+            found_src = src;
+        } else if (mark != found_mark
+                   || !ipv6_addr_equals(&src, &found_src)) {
+            *conflict = true;
+            return NULL;
+        }
+    }
+    return found;
+}
+
+/* Returns the tnl_port that is the best match for the tunnel data in 'flow',
+ * or NULL if no tnl_port matches 'flow'.  'ignore_key' skips in_key (pre-pop
+ * snoop has no tun_id).  If ignore_key and several ports match in the first
+ * map that has a candidate and they disagree on mark or src, return NULL. */
+static struct tnl_port *
+tnl_find__(const struct flow *flow, bool ignore_key) OVS_REQ_RDLOCK(rwlock)
+{
+    struct in6_addr local = flow_tnl_dst(&flow->tunnel);
     enum ip_src_type ip_src;
     int in_key_flow;
     int ip_dst_flow;
@@ -567,6 +637,7 @@ tnl_find(const struct flow *flow) OVS_REQ_RDLOCK(rwlock)
                 if (map) {
                     struct tnl_port *tnl_port;
                     struct tnl_match match;
+                    bool conflict = false;
 
                     memset(&match, 0, sizeof match);
 
@@ -577,7 +648,7 @@ tnl_find(const struct flow *flow) OVS_REQ_RDLOCK(rwlock)
                      * packets. */
                     match.in_key = in_key_flow ? 0 : flow->tunnel.tun_id;
                     if (ip_src == IP_SRC_CFG) {
-                        match.ipv6_src = flow_tnl_dst(&flow->tunnel);
+                        match.ipv6_src = local;
                     }
                     if (!ip_dst_flow) {
                         match.ipv6_dst = flow_tnl_src(&flow->tunnel);
@@ -593,14 +664,24 @@ tnl_find(const struct flow *flow) OVS_REQ_RDLOCK(rwlock)
                     } else {
                         match.pt_mode = NETDEV_PT_LEGACY_L2;
                     }
-                    tnl_port = tnl_find_exact(&match, map);
+                    tnl_port = ignore_key
+                        ? tnl_find_ignore_key(&match, map, &local, &conflict)
+                        : tnl_find_exact(&match, map);
+                    if (conflict) {
+                        return NULL;
+                    }
                     if (tnl_port) {
                         return tnl_port;
                     }
 
                     /* Then check for a packet type aware port. */
                     match.pt_mode = NETDEV_PT_AWARE;
-                    tnl_port = tnl_find_exact(&match, map);
+                    tnl_port = ignore_key
+                        ? tnl_find_ignore_key(&match, map, &local, &conflict)
+                        : tnl_find_exact(&match, map);
+                    if (conflict) {
+                        return NULL;
+                    }
                     if (tnl_port) {
                         return tnl_port;
                     }
@@ -612,6 +693,12 @@ tnl_find(const struct flow *flow) OVS_REQ_RDLOCK(rwlock)
     }
 
     return NULL;
+}
+
+static struct tnl_port *
+tnl_find(const struct flow *flow) OVS_REQ_RDLOCK(rwlock)
+{
+    return tnl_find__(flow, false);
 }
 
 /* Returns a pointer to the 'tnl_match_maps' element corresponding to 'm''s
@@ -741,6 +828,47 @@ tnl_port_get_type(const struct ofport_dpif *ofport) OVS_REQ_RDLOCK(rwlock)
     tnl_port = tnl_find_ofport(ofport);
     return !tnl_port ? NULL :
                        netdev_get_type(tnl_port->netdev);
+}
+
+/* Overlay port for native-tunnel snoop.  Same map and pt_mode order as
+ * tnl_find(); tun_id is ignored (not in the pre-pop flow).  False if no
+ * port matches, or if several match in the first map that has a
+ * candidate and they disagree on mark or src (fail closed).  Unset
+ * egress_pkt_mark yields 0: output would keep the overlay pkt_mark,
+ * which this path does not have. */
+bool
+tnl_port_get_egress_params(odp_port_t odp_port,
+                           const struct in6_addr *remote,
+                           const struct in6_addr *local,
+                           ovs_be32 packet_type,
+                           uint32_t *mark, struct in6_addr *src)
+    OVS_EXCLUDED(rwlock)
+{
+    struct tnl_port *tnl_port;
+    struct flow flow;
+
+    *mark = 0;
+    *src = in6addr_any;
+
+    memset(&flow, 0, sizeof flow);
+    flow.in_port.odp_port = odp_port;
+    flow.packet_type = packet_type;
+    if (IN6_IS_ADDR_V4MAPPED(remote)) {
+        flow.tunnel.ip_src = in6_addr_get_mapped_ipv4(remote);
+        flow.tunnel.ip_dst = in6_addr_get_mapped_ipv4(local);
+    } else {
+        flow.tunnel.ipv6_src = *remote;
+        flow.tunnel.ipv6_dst = *local;
+    }
+
+    fat_rwlock_rdlock(&rwlock);
+    tnl_port = tnl_find__(&flow, true);
+    if (tnl_port) {
+        tnl_port_egress_from_cfg(tnl_port, local, mark, src);
+    }
+    fat_rwlock_unlock(&rwlock);
+
+    return tnl_port != NULL;
 }
 
 int

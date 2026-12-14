@@ -1778,3 +1778,196 @@ AT_CHECK([ovs-appctl ofproto/trace ovs-dummy 'in_port(int-br),dnl
 
 OVS_VSWITCHD_STOP
 AT_CLEANUP
+
+dnl VXLAN to 1.1.2.88:4789, VNI 123.  $1 = outer src, $2 = IPv4 checksum.
+m4_define([NSNOOP_PKT], [aa55aa550000f8bc1244cafe08004500004e000100004011$2$1[]01010258c85312b5003a00000c00000300007b00ffffffffffff00000000000008004500001c0001000040117cce7f0000017f0000010035003500080172])
+
+AT_SETUP([tunnel_push_pop - neigh snoop])
+OVS_VSWITCHD_START([add-port br0 p0 -- set Interface p0 type=dummy ofport_request=1 other-config:hwaddr=aa:55:aa:55:00:00])
+AT_CHECK([ovs-vsctl add-br int-br -- set bridge int-br datapath_type=dummy])
+AT_CHECK([ovs-vsctl add-port int-br t1 -- set Interface t1 type=vxlan \
+                       options:remote_ip=1.1.2.92 options:key=123 \
+                    -- add-port int-br t2 -- set Interface t2 type=vxlan \
+                       options:remote_ip=10.1.2.92 options:key=123 \
+                    -- add-port int-br t3 -- set Interface t3 type=vxlan \
+                       options:remote_ip=10.2.2.92 options:local_ip=1.1.2.88 \
+                       options:key=123 \
+                    -- add-port int-br t4 -- set Interface t4 type=vxlan \
+                       options:remote_ip=10.6.6.92 options:key=123 \
+                       options:egress_pkt_mark=1234 \
+                    -- add-port int-br t5 -- set Interface t5 type=vxlan \
+                       options:remote_ip=10.7.7.92 options:key=123 \
+                       options:egress_pkt_mark=1234 \
+                    -- add-port int-br t6 -- set Interface t6 type=vxlan \
+                       options:remote_ip=10.9.9.92 options:key=123 \
+                    -- add-port int-br tflow -- set Interface tflow type=vxlan \
+                       options:remote_ip=flow options:key=123 \
+                       options:egress_pkt_mark=9999 \
+                    -- add-port int-br tk1 -- set Interface tk1 type=vxlan \
+                       options:remote_ip=10.10.10.92 options:key=5 \
+                       options:egress_pkt_mark=1111 \
+                    -- add-port int-br tk2 -- set Interface tk2 type=vxlan \
+                       options:remote_ip=10.10.10.92 options:key=7 \
+                       options:egress_pkt_mark=2222])
+AT_CHECK([ovs-ofctl add-flow br0 action=normal])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br0 1.1.2.88/24], [0], [OK
+])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br0 10.2.2.88/24], [0], [OK
+])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br0 10.6.6.88/24], [0], [OK
+])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br0 10.7.7.88/24], [0], [OK
+])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br0 10.10.10.88/24], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/add 10.1.2.0/24 br0 1.1.2.1], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/add 10.2.2.0/24 br0 1.1.2.1 table=10], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/rule/add from=1.1.2.88/32 table=10], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/add 10.6.6.0/24 br0 1.1.2.1 pkt_mark=1234], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/add 10.7.7.92/32 br0 1.1.2.1], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/add 10.7.7.92/32 br0 pkt_mark=1234], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/add 10.10.10.92/32 br0 pkt_mark=1111], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/add 10.10.10.92/32 br0 pkt_mark=2222], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 1.1.2.92 aa:bb:cc:00:00:01], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 10.1.2.92 aa:bb:cc:00:00:02], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 10.2.2.92 aa:bb:cc:00:00:03], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 10.6.6.92 aa:bb:cc:00:00:04], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 10.7.7.92 aa:bb:cc:00:00:05], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 10.9.9.92 aa:bb:cc:00:00:06], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 10.10.10.92 aa:bb:cc:00:00:0a], [0], [OK
+])
+
+dnl On-link 1.1.2.92: learn (BFD after NIC MAC change).
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP_PKT([0101025c], [73e9])'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 1.1.2.92], [0], [dnl
+1.1.2.92                                      f8:bc:12:44:ca:fe   br0
+])
+dnl Routed 10.1.2.92: do not learn.
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP_PKT([0a01025c], [6ae9])'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 10.1.2.92], [0], [dnl
+10.1.2.92                                     aa:bb:cc:00:00:02   br0
+])
+dnl Policy-routed via configured local_ip (equals outer dst on match).
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP_PKT([0a02025c], [6ae8])'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 10.2.2.92], [0], [dnl
+10.2.2.92                                     aa:bb:cc:00:00:03   br0
+])
+dnl Egress mark 1234 makes 10.6.6.92 routed (mark 0 is on-link).
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP_PKT([0a06065c], [66e4])'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 10.6.6.92], [0], [dnl
+10.6.6.92                                     aa:bb:cc:00:00:04   br0
+])
+dnl Egress mark 1234 makes 10.7.7.92 on-link; exact remote beats tflow's 9999.
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP_PKT([0a07075c], [65e3])'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 10.7.7.92], [0], [dnl
+10.7.7.92                                     f8:bc:12:44:ca:fe   br0
+])
+dnl No route: do not learn.
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP_PKT([0a09095c], [63e1])'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 10.9.9.92], [0], [dnl
+10.9.9.92                                     aa:bb:cc:00:00:06   br0
+])
+dnl Two fixed-key ports, same remote, different marks: fail closed.
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP_PKT([0a0a0a5c], [62e0])'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 10.10.10.92], [0], [dnl
+10.10.10.92                                   aa:bb:cc:00:00:0a   br0
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([tunnel_push_pop - neigh snoop local_ip flow])
+OVS_VSWITCHD_START([add-port br0 p0 -- set Interface p0 type=dummy ofport_request=1 other-config:hwaddr=aa:55:aa:55:00:00])
+AT_CHECK([ovs-vsctl add-br int-br -- set bridge int-br datapath_type=dummy])
+AT_CHECK([ovs-vsctl add-port int-br t1 -- set Interface t1 type=vxlan \
+                       options:remote_ip=flow options:local_ip=flow \
+                       options:key=123])
+AT_CHECK([ovs-ofctl add-flow br0 action=normal])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br0 1.1.2.88/24], [0], [OK
+])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br0 10.8.8.88/24], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 10.8.8.92 aa:bb:cc:00:00:08], [0], [OK
+])
+
+dnl local_ip=flow uses outer dst as src.  Main table is on-link: learn.
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP_PKT([0a08085c], [64e2])'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 10.8.8.92], [0], [dnl
+10.8.8.92                                     f8:bc:12:44:ca:fe   br0
+])
+dnl Source-keyed rule sends 10.8.8.0/24 to a gateway: do not learn.
+AT_CHECK([ovs-appctl tnl/neigh/set br0 10.8.8.92 aa:bb:cc:00:00:08], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/add 10.8.8.0/24 br0 1.1.2.1 table=10], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/rule/add from=1.1.2.88/32 table=10], [0], [OK
+])
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP_PKT([0a08085c], [64e2])'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 10.8.8.92], [0], [dnl
+10.8.8.92                                     aa:bb:cc:00:00:08   br0
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([tunnel_push_pop - neigh snoop other port])
+OVS_VSWITCHD_START([add-port br0 p0 -- set Interface p0 type=dummy ofport_request=1 other-config:hwaddr=aa:55:aa:55:00:00])
+AT_CHECK([ovs-vsctl add-port br0 p1 -- set Interface p1 type=dummy ofport_request=2])
+AT_CHECK([ovs-vsctl add-br br1 -- set bridge br1 datapath_type=dummy])
+AT_CHECK([ovs-vsctl add-br int-br -- set bridge int-br datapath_type=dummy])
+AT_CHECK([ovs-vsctl add-port int-br t1 -- set Interface t1 type=vxlan \
+                       options:remote_ip=10.3.3.92 options:key=123 \
+                    -- add-port int-br t2 -- set Interface t2 type=vxlan \
+                       options:remote_ip=10.4.4.92 options:key=123])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br0 1.1.2.88/24], [0], [OK
+])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br1 10.3.3.88/24], [0], [OK
+])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr p1 10.4.4.88/24], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 10.3.3.92 aa:bb:cc:00:00:07], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 10.4.4.92 aa:bb:cc:00:00:08], [0], [OK
+])
+
+dnl On-link on br1, not the receiving bridge.
+AT_CHECK([ovs-ofctl add-flow br0 action=normal])
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP_PKT([0a03035c], [69e7])'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 10.3.3.92], [0], [dnl
+10.3.3.92                                     aa:bb:cc:00:00:07   br0
+])
+dnl On-link via p1; terminate on LOCAL so xport is br0, not p1.
+AT_CHECK([ovs-ofctl del-flows br0])
+AT_CHECK([ovs-ofctl add-flow br0 actions=LOCAL])
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP_PKT([0a04045c], [68e6])'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 10.4.4.92], [0], [dnl
+10.4.4.92                                     aa:bb:cc:00:00:08   br0
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP

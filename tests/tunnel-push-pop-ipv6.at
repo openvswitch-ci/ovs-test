@@ -957,3 +957,54 @@ AT_CHECK([grep -q "GENEVE_ACT" stdout])
 
 OVS_VSWITCHD_STOP
 AT_CLEANUP
+
+dnl VXLAN to 2001:cafe::88:4789, VNI 123.  $1 = outer IPv6 src, $2 = UDP csum.
+m4_define([NSNOOP6_PKT], [aa55aa550000f8bc1244cafe86dd60000000003a1140$1[]2001cafe000000000000000000000088c85312b5003a$2[]0c00000300007b00ffffffffffff00000000000008004500001c0001000040117cce7f0000017f0000010035003500080172])
+
+AT_SETUP([tunnel_push_pop_ipv6 - neigh snoop])
+OVS_VSWITCHD_START([add-port br0 p0 -- set Interface p0 type=dummy ofport_request=1 other-config:hwaddr=aa:55:aa:55:00:00])
+AT_CHECK([ovs-vsctl add-br int-br -- set bridge int-br datapath_type=dummy])
+AT_CHECK([ovs-vsctl add-port int-br t1 -- set Interface t1 type=vxlan \
+                       options:remote_ip=2001:cafe::92 options:key=123 \
+                    -- add-port int-br t2 -- set Interface t2 type=vxlan \
+                       options:remote_ip=2001:db8:1::92 options:key=123 \
+                    -- add-port int-br t3 -- set Interface t3 type=vxlan \
+                       options:remote_ip=2001:db8:3::92 \
+                       options:local_ip=2001:cafe::88 options:key=123])
+AT_CHECK([ovs-ofctl add-flow br0 action=normal])
+AT_CHECK([ovs-appctl netdev-dummy/ip6addr br0 2001:cafe::88/64], [0], [OK
+])
+AT_CHECK([ovs-appctl netdev-dummy/ip6addr br0 2001:db8:3::88/64], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/add 2001:db8:1::/64 br0 2001:cafe::1], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/add 2001:db8:3::/64 br0 2001:cafe::1 table=10], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/rule/add -6 from=2001:cafe::88/128 table=10], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 2001:cafe::92 aa:bb:cc:00:00:01], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 2001:db8:1::92 aa:bb:cc:00:00:02], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 2001:db8:3::92 aa:bb:cc:00:00:03], [0], [OK
+])
+
+dnl On-link: learn.  Routed and policy-routed (via local_ip): do not.
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP6_PKT([2001cafe000000000000000000000092], [bc70])'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 2001:cafe::92], [0], [dnl
+2001:cafe::92                                 f8:bc:12:44:ca:fe   br0
+])
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP6_PKT([20010db8000100000000000000000092], [79b6])'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 2001:db8:1::92], [0], [dnl
+2001:db8:1::92                                aa:bb:cc:00:00:02   br0
+])
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'NSNOOP6_PKT([20010db8000300000000000000000092], [79b4])'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep 2001:db8:3::92], [0], [dnl
+2001:db8:3::92                                aa:bb:cc:00:00:03   br0
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
