@@ -17,6 +17,7 @@
 import email
 import getopt
 import os
+import pathlib
 import re
 import subprocess
 import sys
@@ -164,6 +165,7 @@ __regex_nonascii_characters = re.compile("[^\u0000-\u007f]")
 __regex_efgrep = re.compile(r'.*[ef]grep.*$')
 __regex_static_inline_c_file = re.compile(r'^\s*static\s+inline')
 __regex_always_inline = re.compile(r'\s*ALWAYS_INLINE\s*')
+__regex_email_addr = re.compile(r'<(.*?)>')
 
 skip_leading_whitespace_check = False
 skip_trailing_whitespace_check = False
@@ -860,7 +862,7 @@ def get_top_directory():
 def update_missing_authors(diffed_line):
     global missing_authors
     for author in missing_authors:
-        m = re.search(r'<(.*?)>', author)
+        m = __regex_email_addr.search(author)
         if not m:
             continue
         pattern = r'\b' + re.escape(m.group(1)) + r'\b'
@@ -872,25 +874,35 @@ def update_missing_authors(diffed_line):
     return False
 
 
-def do_authors_exist(authors):
-    authors = list(set(authors))
-    missing_authors = []
-
+def _read_text(path: Path) -> str:
+    """Read a file, raising FileNotFoundError with the path in the message."""
     try:
-        authors_file = get_top_directory() + "/AUTHORS.rst"
-        with open(authors_file, "r", encoding="utf-8") as file:
-            file_content = file.read()
-            for author in authors:
-                m = re.search(r'<(.*?)>', author)
-                if not m:
-                    continue
-                pattern = r'\b' + re.escape(m.group(1)) + r'\b'
-                if re.search(pattern, file_content) is None:
-                    missing_authors.append(author)
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Could not open '{path}'!") from exc
 
+
+def do_authors_exist(authors):
+    """Return authors whose email address appears in neither AUTHORS.rst nor
+       .mailmap."""
+    top = pathlib.Path(get_top_directory())
+    try:
+        authors_txt = _read_text(top / "AUTHORS.rst")
+        mailmap_txt = _read_text(top / ".mailmap")
     except FileNotFoundError:
-        print_error("Could not open AUTHORS.rst in '%s/'!" %
+        print_error("Could not open AUTHORS.rst or .mailmap in '%s/'!" %
                     get_top_directory())
+        return []
+
+    missing_authors = []
+    for author in dict.fromkeys(authors):
+        m = __regex_email_addr.search(author)
+        if not m:
+            continue
+        email = m.group(1)
+        if re.search(r"\b" + re.escape(email) + r"\b", authors_txt) is None \
+                and f"<{email}>" not in mailmap_txt:
+            missing.append(author)
 
     return missing_authors
 
