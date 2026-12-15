@@ -865,8 +865,16 @@ netdev_pop_header(struct netdev *netdev, struct dp_packet_batch *batch)
     size_t i, size = dp_packet_batch_size(batch);
 
     DP_PACKET_BATCH_REFILL_FOR_EACH (i, size, packet, batch) {
+        uint32_t max_len = batch->trunc ? dp_packet_get_send_len(packet) : 0;
+
         packet = netdev->netdev_class->pop_header(packet);
         if (packet) {
+            /* Tunnel validation needs the complete outer packet.  Recompute
+             * the cut length for the shorter, decapsulated packet. */
+            if (OVS_UNLIKELY(batch->trunc)) {
+                dp_packet_set_cutlen(packet, max_len);
+            }
+
             /* Reset the offload flags if present, to avoid wrong
              * interpretation in the further packet processing when
              * recirculated.*/

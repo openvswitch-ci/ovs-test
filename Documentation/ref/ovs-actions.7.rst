@@ -422,9 +422,10 @@ ports, with the error ``OFPBAC_BAD_OUT_PORT``.
 With ``max_len``, the packet is truncated to at most *nbytes* bytes before
 being output.  In this case, the output port may not be a patch port.
 Truncation is just for the single output action, so that later actions in the
-OpenFlow pipeline work with the complete packet.  The truncation feature is
-meant for use in monitoring applications, e.g. for mirroring packets to a
-collector.
+OpenFlow pipeline work with the complete packet.  When the userspace datapath
+encapsulates or decapsulates a tunnel packet on output, ``max_len`` limits
+the inner packet.  Truncation is intended for monitoring applications, e.g.
+for mirroring packets to a collector.
 
 When an ``output`` action specifies the number of a port that does not
 currently exist (and is not in the range for standard ports), the OpenFlow

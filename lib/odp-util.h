@@ -309,6 +309,7 @@ enum user_action_cookie_type {
     USER_ACTION_COOKIE_FLOW_SAMPLE,  /* Packet for per-flow sampling. */
     USER_ACTION_COOKIE_IPFIX,        /* Packet for per-bridge IPFIX sampling. */
     USER_ACTION_COOKIE_CONTROLLER,   /* Forward packet to controller. */
+    USER_ACTION_COOKIE_TNL_NEIGH,    /* Learn a tunnel neighbor. */
 };
 
 /* user_action_cookie is passed as argument to OVS_ACTION_ATTR_USERSPACE. */
@@ -318,6 +319,9 @@ struct user_action_cookie {
     struct uuid ofproto_uuid;   /* UUID of ofproto-dpif. */
 
     union {
+        /* Output interface for an ARP reply or NA, zero for a GARP. */
+        struct uuid tnl_neigh_port;
+
         struct {
             /* USER_ACTION_COOKIE_SFLOW. */
             ovs_be16 vlan_tci;      /* Destination VLAN TCI. */
@@ -326,8 +330,9 @@ struct user_action_cookie {
 
         struct {
             /* USER_ACTION_COOKIE_SLOW_PATH. */
-            uint16_t unused;
+            uint16_t metered;       /* Set if the upcall passed a meter. */
             uint32_t reason;        /* enum slow_path_reason. */
+            uint32_t meter_id;      /* Valid when metered is set. */
         } slow_path;
 
         struct {

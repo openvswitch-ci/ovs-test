@@ -1,5 +1,13 @@
 AT_BANNER([tunnel_push_pop])
 
+dnl Save a matching datapath flow's ID and hit count before the next packet.
+m4_define([TNL_SNAPSHOT_FLOW], [
+OVS_WAIT_UNTIL([ovs-appctl dpctl/dump-flows -m | grep '$1' > flow])
+ufid=$(cut -d, -f1 flow)
+hits=$(sed -n 's/.* packets:\([[0-9]]*\),.*/\1/p' flow)
+AT_CHECK([test -n "$hits"])
+])
+
 AT_SETUP([tunnel_push_pop - erspan])
 OVS_VSWITCHD_START([add-port br0 p0 -- set Interface p0 type=dummy ofport_request=1 other-config:hwaddr=aa:55:aa:55:00:00])
 AT_CHECK([ovs-vsctl add-br int-br -- set bridge int-br datapath_type=dummy], [0])
@@ -469,7 +477,7 @@ ovs-appctl: ovs-vswitchd: server returned an error
 AT_CHECK([ovs-appctl tnl/neigh/aging 1], [0], [OK
 ])
 
-dnl Retrans must be smaller than aging.
+dnl Retrans must not exceed aging.
 AT_CHECK([ovs-appctl tnl/neigh/retrans_time 2000], [2], [], [dnl
 retrans_time value cannot be greater than aging
 ovs-appctl: ovs-vswitchd: server returned an error
@@ -487,6 +495,9 @@ aging value cannot be less than retrans_time
 ovs-appctl: ovs-vswitchd: server returned an error
 ])
 
+AT_CHECK([ovs-appctl tnl/neigh/retrans_time 1000], [0], [OK
+])
+
 dnl Set the aging time to 5 seconds
 AT_CHECK([ovs-appctl tnl/neigh/aging 5], [0], [OK
 ])
@@ -495,8 +506,11 @@ dnl Read the current aging time
 AT_CHECK([ovs-appctl tnl/neigh/aging], [0], [5
 ])
 
-AT_CHECK([ovs-appctl tnl/neigh/retrans_time], [0], [5000
+AT_CHECK([ovs-appctl tnl/neigh/retrans_time], [0], [1000
 ])
+
+dnl Freeze time so deadlines depend only on explicit time/warp calls.
+AT_CHECK([ovs-appctl time/stop])
 
 dnl Add an entry
 AT_CHECK([ovs-appctl tnl/neigh/set br0 1.1.2.92 aa:bb:cc:00:00:01], [0], [OK
@@ -506,7 +520,81 @@ AT_CHECK([ovs-appctl tnl/neigh/show | grep br0 | sort], [0], [dnl
 1.1.2.92                                      aa:bb:cc:00:00:01   br0
 ])
 
-ovs-appctl time/warp 5000
+dnl Refresh early enough to retry twice before expiration.
+request='08060001080006040001.*0101025c$'
+before=$(ovs-pcap p0.pcap | grep -c "$request")
+AT_CHECK([ovs-appctl time/warp 2499], [0], [ignore])
+AT_CHECK([ovs-appctl tnl/neigh/show], [0], [ignore])
+AT_CHECK([test $(ovs-pcap p0.pcap | grep -c "$request") -eq $before])
+AT_CHECK([ovs-appctl time/warp 1], [0], [ignore])
+OVS_WAIT_UNTIL_EQUAL([ovs-pcap p0.pcap | grep -c "$request"], [$((before + 1))])
+
+dnl The cached MAC remains usable while the refresh is outstanding.
+AT_CHECK([ovs-appctl tnl/neigh/show | grep br0 | sort], [0], [dnl
+1.1.2.92                                      aa:bb:cc:00:00:01   br0 REFRESHING
+])
+
+dnl Forward a packet through the tunnel while the refresh is unanswered.
+AT_CHECK([ovs-ofctl -O OpenFlow13 packet-out int-br CONTROLLER "output:2" '50540000000a5054000000091235'])
+OVS_WAIT_UNTIL([ovs-pcap p0.pcap | grep -q '^aabbcc000001.*50540000000a5054000000091235'])
+
+dnl A lost first probe is retried before the original expiration.
+AT_CHECK([ovs-appctl time/warp 100], [0], [ignore])
+AT_CHECK([ovs-appctl tnl/neigh/aging 5], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/retrans_time 1000], [0], [OK
+])
+AT_CHECK([ovs-appctl time/warp 1], [0], [ignore])
+AT_CHECK([ovs-appctl tnl/neigh/show], [0], [ignore])
+AT_CHECK([test $(ovs-pcap p0.pcap | grep -c "$request") -eq $((before + 1))])
+dnl A changed interval is measured from the last attempt.
+AT_CHECK([ovs-appctl tnl/neigh/retrans_time 1200], [0], [OK
+])
+AT_CHECK([ovs-appctl time/warp 1098], [0], [ignore])
+AT_CHECK([ovs-appctl tnl/neigh/show], [0], [ignore])
+AT_CHECK([test $(ovs-pcap p0.pcap | grep -c "$request") -eq $((before + 1))])
+AT_CHECK([ovs-appctl time/warp 1], [0], [ignore])
+OVS_WAIT_UNTIL_EQUAL([ovs-pcap p0.pcap | grep -c "$request"], [$((before + 2))])
+
+dnl A second lost probe gets one more attempt before expiration.
+AT_CHECK([ovs-appctl tnl/neigh/retrans_time 1000], [0], [OK
+])
+AT_CHECK([ovs-appctl time/warp 1000], [0], [ignore])
+OVS_WAIT_UNTIL_EQUAL([ovs-pcap p0.pcap | grep -c "$request"], [$((before + 3))])
+
+dnl TNL_ARP_REPLY(SENDER_IP, TARGET_IP, SENDER_MAC)
+m4_define([TNL_ARP_REPLY], [m4_join([,],
+  [eth(src=$3,dst=aa:55:aa:55:00:00),eth_type(0x0806)],
+  [arp(sip=$1,tip=$2,op=2,sha=$3,tha=aa:55:aa:55:00:00)])])
+
+dnl A reply renews the entry and allows another refresh cycle.
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'TNL_ARP_REPLY(1.1.2.92, 1.1.2.88, aa:bb:cc:00:00:01)'])
+OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q 'aa:bb:cc:00:00:01   br0$'])
+AT_CHECK([ovs-appctl time/warp 4000], [0], [ignore])
+OVS_WAIT_UNTIL_EQUAL([ovs-pcap p0.pcap | grep -c "$request"], [$((before + 4))])
+
+AT_CHECK([ovs-appctl tnl/neigh/show | grep br0 | sort], [0], [dnl
+1.1.2.92                                      aa:bb:cc:00:00:01   br0 REFRESHING
+])
+
+dnl Forward beyond the original deadline after the reply renewed the entry.
+AT_CHECK([ovs-ofctl -O OpenFlow13 packet-out int-br CONTROLLER "output:2" '50540000000a5054000000091236'])
+OVS_WAIT_UNTIL([ovs-pcap p0.pcap | grep -q '^aabbcc000001.*50540000000a5054000000091236'])
+
+dnl The same reply must renew the entry even after its flow is installed.
+TNL_SNAPSHOT_FLOW([arp(sip=1.1.2.92,tip=1.1.2.88,op=2,.*tnl_neigh(])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'TNL_ARP_REPLY(1.1.2.92, 1.1.2.88, aa:bb:cc:00:00:01)'])
+OVS_WAIT_UNTIL([ovs-appctl dpctl/get-flow "$ufid" | grep -q "packets:$((hits + 1)),"])
+OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q 'aa:bb:cc:00:00:01   br0$'])
+
+dnl The second reply keeps the entry past the first reply's deadline.
+AT_CHECK([ovs-appctl time/warp 1000], [0], [ignore])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep -q 'aa:bb:cc:00:00:01   br0$'])
+
+dnl An unanswered refresh does not keep the entry past its expiration.
+AT_CHECK([ovs-appctl time/warp 1500], [0], [ignore])
+OVS_WAIT_UNTIL_EQUAL([ovs-pcap p0.pcap | grep -c "$request"], [$((before + 5))])
+AT_CHECK([ovs-appctl time/warp 2500], [0], [ignore])
 
 dnl Check the entry has been removed
 AT_CHECK([ovs-appctl tnl/neigh/show | grep br0 | sort], [0], [dnl
@@ -1386,6 +1474,28 @@ ipv4(src=10.0.0.2,dst=10.0.0.11,proto=17,tos=0,ttl=64,frag=0x4000),dnl
 udp(src=0,dst=4789,csum=0x0),vxlan(flags=0x8000000,vni=0x0)),out_port(100)),8),7
 ])
 
+dnl Truncate the inner frame before pushing the 50-byte VXLAN header.
+AT_CHECK([ovs-vsctl set Interface p8 options:tx_pcap=trunc.pcap \
+                 -- set Interface p7 options:tx_pcap=p7.pcap])
+AT_CHECK([ovs-ofctl mod-flows ovs-tun0 'in_port=p7,actions=output(port=tun0,max_len=64),in_port'])
+inner=50540000000a5054000000091235$(printf '%0100d' 0)
+frame=$inner$(printf '%0128d' 0)
+AT_CHECK([ovs-appctl netdev-dummy/receive p7 "$frame"])
+OVS_WAIT_UNTIL([ovs-pcap p7.pcap | grep -qx "$frame"])
+dnl In the same frame, IPv4 and UDP lengths must include the shortened payload.
+OVS_WAIT_UNTIL([ovs-pcap trunc.pcap | cut -c 33-36,77-80,101- | grep -qx "00640050$inner"])
+
+dnl VXLAN needs the complete outer frame to validate its length.  The
+dnl 128-byte inner frame exceeds only the first limit.  Port 8 must still
+dnl receive the entire 178-byte outer frame.
+AT_CHECK([ovs-ofctl add-flow ovs-tun0 'in_port=tun0,actions=p7'])
+AT_CHECK([ovs-ofctl add-flow br0 'priority=40000,in_port=LOCAL,actions=output(port=IN_PORT,max_len=64),output(port=IN_PORT,max_len=160),8'])
+outer=aa55aa550000aa55aa6600000800450000a4000040004011263d0a00000b0a00000212b512b5009000000800000000000000
+AT_CHECK([ovs-appctl netdev-dummy/receive br0 "$outer$frame"])
+OVS_WAIT_UNTIL([ovs-pcap trunc.pcap | grep -qx "$outer$frame"])
+OVS_WAIT_UNTIL([ovs-pcap p7.pcap | grep -qx "$inner"])
+OVS_WAIT_UNTIL_EQUAL([ovs-pcap p7.pcap | grep -xc "$frame"], [2])
+
 OVS_VSWITCHD_STOP
 AT_CLEANUP
 
@@ -1464,6 +1574,42 @@ AT_CHECK([tail -1 stdout], [0],
 eth(dst=f8:bc:12:44:34:b6,src=aa:55:aa:55:00:03,dl_type=0x0800),dnl
 ipv4(src=1.1.2.88,dst=1.1.2.92,proto=47,tos=0,ttl=64,frag=0x4000),dnl
 gre((flags=0x0,proto=0x6558))),out_port(2)),1
+])
+
+dnl Refresh uses the non-local IP interface, including for manual entries.
+AT_CHECK([ovs-appctl time/stop])
+AT_CHECK([ovs-appctl tnl/neigh/aging 5], [0], [OK
+])
+AT_CHECK([ovs-vsctl set Interface p0 options:tx_pcap=refresh.pcap])
+AT_CHECK([ovs-appctl time/warp 3000], [0], [ignore])
+OVS_WAIT_UNTIL([test $(ovs-pcap refresh.pcap | wc -l) -eq 1])
+AT_CHECK([ovs-pcap refresh.pcap], [0], [dnl
+ffffffffffffaa55aa55000308060001080006040001aa55aa550003010102580000000000000101025c
+])
+AT_CHECK([ovs-appctl tnl/neigh/flush], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 1.1.2.92 f8:bc:12:44:34:b6], [0], [OK
+])
+AT_CHECK([ovs-appctl time/warp 3000], [0], [ignore])
+OVS_WAIT_UNTIL([test $(ovs-pcap refresh.pcap | wc -l) -eq 2])
+AT_CHECK([ovs-pcap refresh.pcap | sort -u], [0], [dnl
+ffffffffffffaa55aa55000308060001080006040001aa55aa550003010102580000000000000101025c
+])
+
+dnl Relearn on vtep0, then remove it.  Even though br0 can address the
+dnl neighbor, refresh must preserve the learned interface and aging deadline.
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'in_port(1),dnl
+  eth(src=f8:bc:12:44:34:b6,dst=aa:55:aa:55:00:03),eth_type(0x0806),dnl
+  arp(sip=1.1.2.92,tip=1.1.2.88,op=2,sha=f8:bc:12:44:34:b6,tha=aa:55:aa:55:00:03)'])
+OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q 'f8:bc:12:44:34:b6   br0$'])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br0 1.1.2.89/24], [0], [OK
+])
+AT_CHECK([ovs-vsctl del-port br0 vtep0])
+AT_CHECK([ovs-appctl time/warp 2500], [0], [ignore])
+OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q 'f8:bc:12:44:34:b6   br0 REFRESHING$'])
+AT_CHECK([ovs-appctl time/warp 2500], [0], [ignore])
+OVS_WAIT_WHILE([ovs-appctl tnl/neigh/show | grep -qF 1.1.2.92])
+AT_CHECK([ovs-pcap refresh.pcap | grep -c '0101025c$'], [0], [2
 ])
 
 OVS_VSWITCHD_STOP
@@ -1775,6 +1921,625 @@ AT_CHECK([ovs-appctl ofproto/trace ovs-dummy 'in_port(int-br),dnl
      -> tunneling to 1.1.2.90 via br0
      -> tunneling to 1.1.2.91 via br1
 ])
+
+dnl Refresh must retain each learned interface despite the source-based routes.
+dnl Equal aging/retrans timers must leave a quiet period after learning.
+AT_CHECK([ovs-appctl time/stop])
+AT_CHECK([ovs-appctl tnl/neigh/aging 2], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/retrans_time 2000], [0], [OK
+])
+AT_CHECK([ovs-vsctl set Interface p0 options:tx_pcap=refresh0.pcap \
+                   -- set Interface p1 options:tx_pcap=refresh1.pcap])
+AT_CHECK([ovs-appctl time/warp 999], [0], [ignore])
+AT_CHECK([ovs-appctl tnl/neigh/show], [0], [ignore])
+AT_CHECK([ovs-pcap refresh0.pcap | wc -l], [0], [0
+])
+AT_CHECK([ovs-pcap refresh1.pcap | wc -l], [0], [0
+])
+AT_CHECK([ovs-appctl time/warp 1], [0], [ignore])
+OVS_WAIT_UNTIL([test $(ovs-pcap refresh0.pcap | wc -l) -eq 1])
+OVS_WAIT_UNTIL([test $(ovs-pcap refresh1.pcap | wc -l) -eq 1])
+AT_CHECK([ovs-pcap refresh0.pcap], [0], [dnl
+ffffffffffffaa55aa55000008060001080006040001aa55aa550000010102500000000000000101025a
+])
+AT_CHECK([ovs-pcap refresh1.pcap | grep -q '010102510000000000000101025b$'])
+dnl Renew the same MAC without causing an immediate new probe.
+AT_CHECK([ovs-appctl tnl/neigh/set br0 1.1.2.90 f8:bc:12:44:34:b0], [0], [OK
+])
+AT_CHECK([ovs-appctl time/warp 999], [0], [ignore])
+AT_CHECK([ovs-appctl tnl/neigh/show], [0], [ignore])
+AT_CHECK([ovs-pcap refresh0.pcap | wc -l], [0], [1
+])
+AT_CHECK([ovs-appctl time/warp 1], [0], [ignore])
+OVS_WAIT_UNTIL([test $(ovs-pcap refresh0.pcap | wc -l) -eq 2])
+
+dnl Raising the default lifetime must not advance this entry's first probe.
+AT_CHECK([ovs-appctl tnl/neigh/retrans_time 1000], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 1.1.2.90 f8:bc:12:44:34:b0], [0], [OK
+])
+AT_CHECK([ovs-appctl time/warp 100], [0], [ignore])
+AT_CHECK([ovs-appctl tnl/neigh/aging 60], [0], [OK
+])
+AT_CHECK([ovs-appctl time/warp 899], [0], [ignore])
+AT_CHECK([ovs-appctl tnl/neigh/show], [0], [ignore])
+AT_CHECK([ovs-pcap refresh0.pcap | wc -l], [0], [2
+])
+AT_CHECK([ovs-appctl time/warp 1], [0], [ignore])
+OVS_WAIT_UNTIL([test $(ovs-pcap refresh0.pcap | wc -l) -eq 3])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([tunnel_push_pop - neighbor changes revalidate cached flows])
+
+OVS_VSWITCHD_START([add-port br0 p0 \
+                    -- set Interface p0 type=dummy ofport_request=1])
+AT_CHECK([ovs-vsctl add-br int-br -- set bridge int-br datapath_type=dummy \
+          -- add-port int-br t1 -- set Interface t1 type=vxlan \
+             options:remote_ip=1.1.2.92 ofport_request=2])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br0 1.1.2.88/24], [0], [OK
+])
+dnl Avoid NORMAL learning so it cannot independently trigger revalidation.
+AT_CHECK([ovs-ofctl add-flow br0 'in_port=LOCAL,actions=1'])
+AT_CHECK([ovs-ofctl add-flow br0 'in_port=1,actions=LOCAL'])
+AT_CHECK([ovs-ofctl add-flow int-br 'in_port=LOCAL,actions=2'])
+AT_CHECK([ovs-vsctl set Interface p0 options:tx_pcap=p0.pcap])
+AT_CHECK([ovs-appctl time/stop])
+AT_CHECK([ovs-appctl tnl/neigh/aging 5], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 1.1.2.92 aa:bb:cc:00:00:01], [0], [OK
+])
+
+packet=50540000000a5054000000091235
+dnl Install a datapath flow and exercise its cached action.
+AT_CHECK([ovs-appctl netdev-dummy/receive int-br "$packet"])
+OVS_WAIT_UNTIL([ovs-appctl dpctl/dump-flows | grep -q 'tnl_push.*dst=aa:bb:cc:00:00:01'])
+AT_CHECK([ovs-appctl netdev-dummy/receive int-br "$packet"])
+OVS_WAIT_UNTIL([test $(ovs-pcap p0.pcap | grep -c "^aabbcc000001.*$packet") -eq 2])
+TNL_SNAPSHOT_FLOW([packets:1,.*tnl_push.*dst=aa:bb:cc:00:00:01])
+
+arp='08060001080006040001aa55aa550000010102580000000000000101025c$'
+AT_CHECK([ovs-appctl time/warp 2500], [0], [ignore])
+OVS_WAIT_UNTIL([test $(ovs-pcap p0.pcap | grep -c "$arp") -eq 1])
+dnl The existing flow still forwards while the proactive probe is unanswered.
+AT_CHECK([ovs-appctl netdev-dummy/receive int-br "$packet"])
+OVS_WAIT_UNTIL([test $(ovs-pcap p0.pcap | grep -c "^aabbcc000001.*$packet") -eq 3])
+OVS_WAIT_UNTIL([ovs-appctl dpctl/get-flow "$ufid" | grep -q "packets:$((hits + 1)),.*tnl_push.*dst=aa:bb:cc:00:00:01"])
+
+dnl A reply with a changed MAC must invalidate the already-cached action.
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'TNL_ARP_REPLY(1.1.2.92, 1.1.2.88, aa:bb:cc:00:00:02)'])
+OVS_WAIT_UNTIL([test $(ovs-appctl dpctl/dump-flows | grep -c 'tnl_push.*dst=aa:bb:cc:00:00:01') -eq 0])
+AT_CHECK([ovs-appctl netdev-dummy/receive int-br "$packet"])
+OVS_WAIT_UNTIL([ovs-appctl dpctl/dump-flows | grep -q 'tnl_push.*dst=aa:bb:cc:00:00:02'])
+AT_CHECK([ovs-appctl netdev-dummy/receive int-br "$packet"])
+OVS_WAIT_UNTIL([test $(ovs-pcap p0.pcap | grep -c "^aabbcc000002.*$packet") -eq 2])
+
+dnl Keep hitting the flow throughout the next three unanswered probes.
+dnl Transmitting packets must not extend the neighbor's learned lifetime.
+delay=2500
+for probes in 2 3 4; do
+    AT_CHECK([ovs-appctl time/warp $delay], [0], [ignore])
+    OVS_WAIT_UNTIL([test $(ovs-pcap p0.pcap | grep -c "$arp") -eq $probes])
+    AT_CHECK([ovs-appctl netdev-dummy/receive int-br "$packet"])
+    delay=1000
+done
+OVS_WAIT_UNTIL([test $(ovs-pcap p0.pcap | grep -c "^aabbcc000002.*$packet") -eq 5])
+AT_CHECK([ovs-appctl dpctl/dump-flows | grep -q 'tnl_push.*dst=aa:bb:cc:00:00:02'])
+AT_CHECK([ovs-appctl time/warp 500], [0], [ignore])
+OVS_WAIT_UNTIL([test $(ovs-appctl dpctl/dump-flows | grep -c 'tnl_push.*dst=aa:bb:cc:00:00:02') -eq 0])
+drops=drop_action_tunnel_neigh_cache_miss
+AT_CHECK([ovs-appctl coverage/read-counter $drops > before])
+AT_CHECK([ovs-appctl netdev-dummy/receive int-br "$packet"])
+OVS_WAIT_UNTIL([test $(ovs-appctl coverage/read-counter $drops) -gt $(cat before)])
+AT_CHECK([ovs-pcap p0.pcap | grep -c "^aabbcc000002.*$packet"], [0], [5
+])
+
+dnl Cold resolution and refresh must use the same local address for a
+dnl reachable gateway outside the interface prefix.  Revalidating the new
+dnl route can send the first probe before the packet-out.
+gateway_arp='08060001080006040001aa55aa55000001010258000000000000c6336401$'
+AT_CHECK([ovs-appctl ovs/route/add 1.1.2.92/32 br0 198.51.100.1], [0], [OK
+])
+AT_CHECK([ovs-ofctl -O OpenFlow13 packet-out int-br CONTROLLER output:2 "$packet"])
+OVS_WAIT_UNTIL([test $(ovs-pcap p0.pcap | grep -c "$gateway_arp") -eq 1])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'TNL_ARP_REPLY(198.51.100.1, 1.1.2.88, aa:bb:cc:00:00:02)'])
+OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -F '198.51.100.1 ' | grep -q 'aa:bb:cc:00:00:02'])
+AT_CHECK([ovs-appctl time/warp 2500], [0], [ignore])
+OVS_WAIT_UNTIL([test $(ovs-pcap p0.pcap | grep -c "$gateway_arp") -eq 2])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([tunnel_push_pop - neighbor refresh during flow restoration])
+
+OVS_VSWITCHD_START([add-port br0 p0 -- set Interface p0 type=dummy dnl
+                    ofport_request=1 options:tx_pcap=p0.pcap], [], [], [],
+                   [-- set Open_vSwitch . other_config:flow-restore-wait=true])
+AT_CHECK([ovs-ofctl add-flow br0 'in_port=LOCAL,actions=1'])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr br0 192.0.2.10/24], [0], [OK
+])
+AT_CHECK([ovs-appctl time/stop])
+AT_CHECK([ovs-appctl tnl/neigh/aging 5], [0], [OK
+])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 192.0.2.91 aa:bb:cc:00:00:01], [0], [OK
+])
+AT_CHECK([ovs-appctl time/warp 2500], [0], [ignore])
+AT_CHECK([ovs-appctl tnl/neigh/set br0 192.0.2.92 aa:bb:cc:00:00:02], [0], [OK
+])
+AT_CHECK([ovs-appctl time/warp 2500], [0], [ignore])
+OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q '192.0.2.92.*REFRESHING'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep -qF 192.0.2.91], [1])
+AT_CHECK([ovs-pcap p0.pcap])
+AT_CHECK([ovs-vsctl remove Open_vSwitch . other_config flow-restore-wait])
+OVS_WAIT_UNTIL([ovs-pcap p0.pcap | grep -q 'c000025c$'])
+AT_CHECK([ovs-pcap p0.pcap | wc -l], [0], [1
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([tunnel_push_pop - manual neighbors on overlapping VLANs])
+
+OVS_VSWITCHD_START([add-port br0 p0 -- set Interface p0 type=dummy dnl
+                    ofport_request=1 options:tx_pcap=p0.pcap])
+AT_CHECK([ovs-vsctl add-port br0 vtep10 -- set Interface vtep10 type=dummy ofport_request=10 dnl
+                 -- add-port br0 vtep20 -- set Interface vtep20 type=dummy ofport_request=20])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr vtep10 192.0.2.10/24], [0], [OK
+])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr vtep20 192.0.2.20/24], [0], [OK
+])
+AT_CHECK([ovs-ofctl add-flow br0 'in_port=10,actions=mod_vlan_vid:10,output:1'])
+AT_CHECK([ovs-ofctl add-flow br0 'in_port=20,actions=mod_vlan_vid:20,output:1'])
+AT_CHECK([ovs-appctl ovs/route/add 192.0.2.91/32 vtep10], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/add 192.0.2.92/32 vtep20], [0], [OK
+])
+dnl A route via another next hop cannot identify the neighbor's VLAN.
+AT_CHECK([ovs-appctl ovs/route/add 192.0.2.93/32 vtep10 192.0.2.1], [0], [OK
+])
+AT_CHECK([ovs-appctl time/stop])
+AT_CHECK([ovs-appctl tnl/neigh/aging 5], [0], [OK
+])
+for host in 91 92 93; do
+    AT_CHECK([ovs-appctl tnl/neigh/set br0 192.0.2.$host aa:bb:cc:00:00:$host], [0], [OK
+])
+done
+AT_CHECK([ovs-appctl time/warp 2500], [0], [ignore])
+OVS_WAIT_UNTIL([ovs-pcap p0.pcap | grep -q '8100000a0806.*c000020a000000000000c000025b$'])
+OVS_WAIT_UNTIL([ovs-pcap p0.pcap | grep -q '810000140806.*c0000214000000000000c000025c$'])
+AT_CHECK([ovs-appctl tnl/neigh/show], [0], [ignore])
+AT_CHECK([ovs-pcap p0.pcap | wc -l], [0], [2
+])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([tunnel_push_pop - flooded GARP preserves the refresh interface])
+
+OVS_VSWITCHD_START([add-port br0 p0 -- set Interface p0 type=dummy dnl
+                    ofport_request=1 options:tx_pcap=p0.pcap])
+AT_CHECK([ovs-vsctl add-port br0 vtepA -- set Interface vtepA type=dummy ofport_request=10 options:tx_pcap=a.pcap dnl
+                 -- add-port br0 vtepB -- set Interface vtepB type=dummy ofport_request=20 options:tx_pcap=b.pcap dnl
+                 -- add-br int-br -- set Bridge int-br datapath_type=dummy dnl
+                 -- add-port int-br t1 -- set Interface t1 type=vxlan dnl
+                    ofport_request=2 options:remote_ip=192.0.2.92])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr vtepA 192.0.2.10/24], [0], [OK
+])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr vtepB 192.0.2.20/24], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/add 192.0.2.92/32 vtepA 198.51.100.1], [0], [OK
+])
+AT_CHECK([ovs-ofctl add-flow br0 'in_port=1,actions=20,10'])
+AT_CHECK([ovs-ofctl add-flow br0 'in_port=10,actions=mod_vlan_vid:10,1'])
+AT_CHECK([ovs-ofctl add-flow br0 'in_port=20,actions=mod_vlan_vid:20,1'])
+AT_CHECK([ovs-appctl time/stop])
+AT_CHECK([ovs-appctl tnl/neigh/aging 5], [0], [OK
+])
+
+AT_CHECK([ovs-ofctl -O OpenFlow13 add-meter br0 'meter=slowpath pktps stats bands=type=drop rate=100'])
+
+dnl A first GARP has no owner.  The direct route selects B although A
+dnl received the last flooded copy.
+AT_CHECK([ovs-appctl ovs/route/add 192.0.2.93/32 vtepB], [0], [OK
+])
+m4_define([TNL_GARP], [m4_join([,],
+  [eth(src=aa:bb:cc:00:00:03,dst=ff:ff:ff:ff:ff:ff),eth_type(0x0806)],
+  [arp(sip=192.0.2.93,tip=192.0.2.93,op=1,sha=aa:bb:cc:00:00:03,tha=00:00:00:00:00:00)])])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'TNL_GARP'])
+OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q '192.0.2.93 .*aa:bb:cc:00:00:03'])
+AT_CHECK([ovs-appctl time/warp 2500], [0], [ignore])
+OVS_WAIT_UNTIL([ovs-pcap p0.pcap | grep -q '810000140806.*c0000214000000000000c000025d$'])
+
+dnl NORMAL floods each packet to both ports.  The miss and the subsequent
+dnl cache hit should each charge the learning meter only once.
+AT_CHECK([ovs-ofctl mod-flows br0 'in_port=1,actions=NORMAL'])
+AT_CHECK([ovs-appctl revalidator/wait])
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'TNL_GARP'])
+TNL_SNAPSHOT_FLOW([arp(sip=192.0.2.93,tip=192.0.2.93,op=1,.*packets:0,.*tnl_neigh(])
+AT_CHECK([ovs-ofctl -O OpenFlow13 meter-stats br0 | grep -q 'packet_in_count:2 '])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'TNL_GARP'])
+OVS_WAIT_UNTIL([ovs-appctl dpctl/get-flow "$ufid" | grep -q "packets:$((hits + 1)),"])
+for pcap in a.pcap b.pcap; do
+    OVS_WAIT_UNTIL([test $(ovs-pcap "$pcap" | grep -c '^ffffffffffffaabbcc0000030806') -eq 3])
+done
+AT_CHECK([ovs-ofctl -O OpenFlow13 meter-stats br0 | grep -q 'packet_in_count:3 '])
+
+dnl A reply for A delivered only to B must preserve the bridge's cached MAC.
+AT_CHECK([ovs-ofctl add-flow br0 'priority=40000,in_port=1,arp,arp_spa=192.0.2.93,arp_tpa=192.0.2.10,actions=20'])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'TNL_ARP_REPLY(192.0.2.93, 192.0.2.10, aa:bb:cc:00:00:04)'])
+OVS_WAIT_UNTIL([ovs-pcap b.pcap | grep -q '^aa55aa550000aabbcc0000040806'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep -q '192.0.2.93 .*aa:bb:cc:00:00:03'])
+
+dnl Only A owns the target of the directed reply.  A subsequent GARP
+dnl replaces the off-prefix gateway's MAC without losing A's local address.
+packet=50540000000a5054000000091235
+probes=0
+for outputs in 10,20 20,10; do
+    AT_CHECK([ovs-ofctl mod-flows br0 "in_port=1,actions=$outputs"])
+    AT_CHECK([ovs-appctl revalidator/wait])
+    AT_CHECK([ovs-appctl netdev-dummy/receive p0 'TNL_ARP_REPLY(198.51.100.1, 192.0.2.10, aa:bb:cc:00:00:01)'])
+    OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q '198.51.100.1 .*aa:bb:cc:00:00:01'])
+    AT_CHECK([ovs-appctl netdev-dummy/receive p0 'eth(src=aa:bb:cc:00:00:02,dst=ff:ff:ff:ff:ff:ff),eth_type(0x0806),arp(sip=198.51.100.1,tip=198.51.100.1,op=2,sha=aa:bb:cc:00:00:02,tha=00:00:00:00:00:00)'])
+    OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q '198.51.100.1 .*aa:bb:cc:00:00:02'])
+    AT_CHECK([ovs-ofctl -O OpenFlow13 packet-out int-br CONTROLLER output:2 "$packet"])
+    probes=$((probes + 1))
+    OVS_WAIT_UNTIL([test $(ovs-pcap p0.pcap | grep -c "^aabbcc000002.*$packet") -eq $probes])
+    AT_CHECK([ovs-appctl time/warp 2500], [0], [ignore])
+    OVS_WAIT_UNTIL([test $(ovs-pcap p0.pcap | grep -c '8100000a0806.*c000020a000000000000c6336401$') -eq $probes])
+    AT_CHECK([ovs-ofctl -O OpenFlow13 meter-stats br0 | grep -q "packet_in_count:$((3 + 2 * probes)) "])
+done
+AT_CHECK([ovs-pcap p0.pcap | grep '810000140806.*c6336401$'], [1])
+
+dnl A directed reply on A is still the refresh path when the same peer
+dnl later sends a VXLAN packet to B, where it is directly reachable.
+AT_CHECK([ovs-appctl ovs/route/add 192.0.2.92/32 vtepB], [0], [OK
+])
+AT_CHECK([ovs-appctl ovs/route/lookup 192.0.2.92], [0], [dnl
+src 192.0.2.20
+gateway ::
+dev vtepB
+])
+AT_CHECK([ovs-ofctl add-flow br0 'priority=40000,in_port=1,ip,actions=20'])
+AT_CHECK([ovs-ofctl add-flow int-br 'in_port=2,actions=drop'])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'TNL_ARP_REPLY(192.0.2.92, 192.0.2.10, aa:bb:cc:00:00:09)'])
+OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q '192.0.2.92 .*aa:bb:cc:00:00:09'])
+dnl Let the entry start refreshing so renewal by a packet with the same
+dnl MAC is visible even though the address mapping itself is unchanged.
+AT_CHECK([ovs-appctl time/warp 2500], [0], [ignore])
+probe_a='8100000a0806.*c000020a000000000000c000025c$'
+OVS_WAIT_UNTIL([test $(ovs-pcap p0.pcap | grep -c "$probe_a") -eq 1])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep -q '192.0.2.92 .*br0 REFRESHING$'])
+vtep_mac=$(ovs-vsctl get Interface vtepB mac_in_use | tr -d ':"')
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 "${vtep_mac}aabbcc00000908004500004e000100004011f62dc000025cc000021412b512b5003a00000800000000000000fe71d883724fbeb6f4e1494a08004500001c0001000040013ede1e0000011e0000020000ffff00000000"])
+OVS_WAIT_UNTIL([ovs-ofctl dump-ports int-br 2 | grep -q 'rx pkts=1,'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep -q '192.0.2.92 .*aa:bb:cc:00:00:09   br0$'])
+AT_CHECK([ovs-appctl time/warp 2500], [0], [ignore])
+OVS_WAIT_UNTIL([test $(ovs-pcap p0.pcap | grep -c "$probe_a") -eq 2])
+AT_CHECK([ovs-pcap p0.pcap | grep '810000140806.*c000025c$'], [1])
+
+dnl Replay A's cached learning action for an address now on B.  The
+dnl packet still goes to A, but the stale action must not change the MAC.
+AT_CHECK([ovs-ofctl add-flow br0 'priority=50000,in_port=1,arp,actions=10'])
+AT_CHECK([ovs-appctl ofproto/trace ovs-dummy 'in_port(1),TNL_ARP_REPLY(192.0.2.92, 192.0.2.10, aa:bb:cc:00:00:05)'], [0], [stdout])
+actions=$(sed -n 's/^Datapath actions: \(.*tnl_neigh(.*\)$/\1/p' stdout)
+AT_CHECK([test -n "$actions"])
+AT_CHECK([ovs-appctl revalidator/pause])
+AT_CHECK([ovs-appctl dpctl/add-flow 'in_port(1),TNL_ARP_REPLY(192.0.2.92, 192.0.2.20, aa:bb:cc:00:00:05)' "$actions"])
+AT_CHECK([ovs-appctl netdev-dummy/receive p0 'TNL_ARP_REPLY(192.0.2.92, 192.0.2.20, aa:bb:cc:00:00:05)'])
+AT_CHECK([ovs-appctl dpctl/dump-flows | grep -q 'sip=192.0.2.92,tip=192.0.2.20,.*packets:1,.*tnl_neigh'])
+AT_CHECK([ovs-appctl revalidator/resume])
+OVS_WAIT_UNTIL([ovs-pcap a.pcap | grep -q '^aa55aa550000aabbcc0000050806'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep -q '192.0.2.92 .*aa:bb:cc:00:00:09'])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([tunnel_push_pop - GARP learning in conditional outputs])
+
+OVS_VSWITCHD_START([add-port br0 t1 -- set Interface t1 type=vxlan dnl
+                    ofport_request=2 options:remote_ip=192.0.2.1])
+add_of_ports br0 1 10 20 30
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr p10 192.0.2.10/24], [0], [OK
+])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr p20 192.0.2.20/24], [0], [OK
+])
+AT_CHECK([ovs-appctl time/stop])
+AT_CHECK([ovs-ofctl -O OpenFlow13 add-meter br0 'meter=slowpath pktps stats bands=type=drop rate=100'])
+
+dnl Each length branch must learn once.  Only the long packet goes to port 30.
+AT_DATA([branches], [dnl
+table=0,priority=40000,in_port=1,arp,actions=check_pkt_larger(100)->NXM_NX_REG0[[0]],resubmit(,1)
+table=1,arp,reg0=0,actions=10,20
+table=1,arp,reg0=1,actions=20,10,30
+])
+AT_CHECK([ovs-ofctl -O OpenFlow13 add-flows br0 branches])
+AT_CHECK([ovs-appctl revalidator/wait])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_GARP'])
+OVS_WAIT_UNTIL([ovs-ofctl -O OpenFlow13 meter-stats br0 | grep -q 'packet_in_count:1 '])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_GARP' --len 128])
+OVS_WAIT_UNTIL([ovs-ofctl -O OpenFlow13 meter-stats br0 | grep -q 'packet_in_count:2 '])
+OVS_WAIT_UNTIL([ovs-ofctl dump-ports br0 30 | grep -q 'tx pkts=1, bytes=128,'])
+
+dnl Rewriting the advertised MAC between outputs needs a new learning copy.
+AT_CHECK([ovs-ofctl -O OpenFlow13 mod-flows br0 'table=1,arp,reg0=0,actions=10,set_field:aa:bb:cc:00:00:04->arp_sha,20'])
+AT_CHECK([ovs-appctl revalidator/wait])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_GARP'])
+OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q '192.0.2.93 .*aa:bb:cc:00:00:04'])
+
+dnl A meter in a clone can drop its flood leg before the learning action.
+dnl The eligible output outside the clone must still learn the announcement.
+AT_CHECK([ovs-ofctl -O OpenFlow13 add-meter br0 'meter=1 pktps burst stats bands=type=drop rate=1 burst_size=1'])
+AT_DATA([clone-flows], [dnl
+table=0,priority=50000,in_port=1,arp,actions=clone(resubmit(,2)),20
+table=2,arp,actions=meter:1,10
+])
+AT_CHECK([ovs-ofctl -O OpenFlow13 add-flows br0 clone-flows])
+AT_CHECK([ovs-appctl revalidator/wait])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_GARP'])
+OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q '192.0.2.93 .*aa:bb:cc:00:00:03'])
+AT_CHECK([ovs-appctl tnl/neigh/flush], [0], [OK
+])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_GARP'])
+AT_CHECK([ovs-ofctl -O OpenFlow13 meter-stats br0 meter=1 | grep -q 'packet_count:1 '])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep -q '192.0.2.93 .*aa:bb:cc:00:00:03'])
+
+dnl Both length branches hit the exhausted meter on the way to port 10.
+dnl The original continues to port 20 and must still learn there.
+AT_DATA([length-flows], [dnl
+table=0,priority=50000,in_port=1,arp,actions=resubmit(,3),20
+table=3,arp,actions=check_pkt_larger(100)->NXM_NX_REG0[[0]],resubmit(,2)
+])
+AT_CHECK([ovs-ofctl -O OpenFlow13 add-flows br0 length-flows])
+AT_CHECK([ovs-appctl revalidator/wait])
+drop_count=1
+for len in 64 128; do
+    AT_CHECK([ovs-appctl tnl/neigh/flush], [0], [OK
+])
+    AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_GARP' --len "$len"])
+    OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q '192.0.2.93 .*aa:bb:cc:00:00:03'])
+    drop_count=$((drop_count + 1))
+    AT_CHECK([ovs-ofctl -O OpenFlow13 meter-stats br0 meter=1 | grep -q "packet_count:$drop_count "])
+done
+
+dnl An unconditional copy before the check also covers the final output.
+AT_CHECK([ovs-ofctl -O OpenFlow13 --strict mod-flows br0 'table=0,priority=50000,in_port=1,arp,actions=10,resubmit(,3),20'])
+AT_CHECK([ovs-appctl revalidator/wait])
+AT_CHECK([ovs-ofctl -O OpenFlow13 meter-stats br0 meter=slowpath > stats])
+before=$(sed -n 's/.*packet_in_count:\([[0-9]]*\).*/\1/p' stats)
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_GARP'])
+OVS_WAIT_UNTIL([ovs-ofctl -O OpenFlow13 meter-stats br0 meter=slowpath | grep -q "packet_in_count:$((before + 1)) "])
+
+dnl Port 30 has no address.  Its metered clone cannot learn, so the copy
+dnl already emitted at port 10 also covers port 20.
+AT_CHECK([ovs-ofctl -O OpenFlow13 add-flow br0 'table=4,arp,actions=meter:1,30'])
+AT_CHECK([ovs-ofctl -O OpenFlow13 --strict mod-flows br0 'table=0,priority=50000,in_port=1,arp,actions=10,clone(resubmit(,4)),20'])
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_GARP'])
+AT_CHECK([ovs-ofctl -O OpenFlow13 meter-stats br0 meter=slowpath | grep -q "packet_in_count:$((before + 2)) "])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([tunnel_push_pop - GARP learning after recirculation])
+
+OVS_VSWITCHD_START([add-port br0 t1 -- set Interface t1 type=vxlan dnl
+                    ofport_request=2 options:remote_ip=192.0.2.1])
+add_of_ports br0 1 10 20
+for port in 10 20; do
+    AT_CHECK([ovs-appctl netdev-dummy/ip4addr p$port 192.0.2.$port/24], [0], [OK
+])
+done
+AT_CHECK([ovs-appctl time/stop])
+AT_CHECK([ovs-ofctl -O OpenFlow13 add-meter br0 'meter=slowpath pktps stats bands=type=drop rate=100'])
+
+dnl Group 1 recirculates to compute dp_hash, then advertises a different
+dnl MAC on port 10.  Group 2 runs group 1 on a copy of the packet.
+AT_CHECK([ovs-ofctl -O OpenFlow15 add-group br0 'group_id=1,type=select,selection_method=dp_hash,bucket=set_field:aa:bb:cc:00:00:04->arp_sha,output:10'])
+AT_CHECK([ovs-ofctl -O OpenFlow15 add-group br0 'group_id=2,type=all,bucket=group:1'])
+
+dnl On both a miss and a hit on the same datapath flow, the original
+dnl packet must reach port 20 and restore its advertised MAC.
+n=0
+for action in 'group:2' 'clone(group:2)' 'clone(group:1)'; do
+    AT_CHECK([ovs-ofctl -O OpenFlow15 add-flow br0 "in_port=1,arp,actions=10,$action,20"])
+    AT_CHECK([ovs-appctl revalidator/purge])
+    AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_GARP'])
+    TNL_SNAPSHOT_FLOW([recirc_id(0),.*arp(sip=192.0.2.93,.*actions:.*recirc(])
+    AT_CHECK([ovs-appctl tnl/neigh/show | grep -q '192.0.2.93 .*aa:bb:cc:00:00:03   br0$'])
+    AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_GARP'])
+    OVS_WAIT_UNTIL([ovs-appctl dpctl/get-flow "$ufid" | grep -q "packets:$((hits + 1)),"])
+    n=$((n + 2))
+    OVS_WAIT_UNTIL([ovs-ofctl dump-ports br0 20 | grep -q "tx pkts=$n,"])
+    AT_CHECK([ovs-appctl tnl/neigh/show | grep -q '192.0.2.93 .*aa:bb:cc:00:00:03   br0$'])
+    AT_CHECK([ovs-ofctl -O OpenFlow13 meter-stats br0 meter=slowpath | grep -q "packet_in_count:$((3 * n)) "])
+done
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([tunnel_push_pop - GARP learning across patch ports])
+
+OVS_VSWITCHD_START([add-br br1 -- set Bridge br1 datapath_type=dummy dnl
+                 -- add-port br0 to-br1 -- set Interface to-br1 type=patch options:peer=to-br0 ofport_request=9 dnl
+                 -- add-port br1 to-br0 -- set Interface to-br0 type=patch options:peer=to-br1 ofport_request=9 dnl
+                 -- add-port br0 t1 -- set Interface t1 type=vxlan ofport_request=2 options:remote_ip=192.0.2.1])
+add_of_ports br0 1 10 20
+add_of_ports br1 40
+for port in 10 20 40; do
+    AT_CHECK([ovs-appctl netdev-dummy/ip4addr p$port 192.0.2.$port/24], [0], [OK
+])
+done
+AT_CHECK([ovs-appctl time/stop])
+for br in br0 br1; do
+    AT_CHECK([ovs-ofctl -O OpenFlow13 add-meter $br 'meter=slowpath pktps stats bands=type=drop rate=100'])
+done
+
+dnl Truncation keeps the clone in the datapath.  Learning on br1 must
+dnl leave the copy at port 10 valid for port 20 on br0.
+AT_CHECK([ovs-ofctl add-flow br0 'in_port=1,arp,actions=10,clone(9),20'])
+AT_CHECK([ovs-ofctl add-flow br0 'in_port=9,arp,actions=10'])
+AT_CHECK([ovs-ofctl add-flow br1 'in_port=9,arp,actions=output(port=40,max_len=32)'])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_GARP'])
+OVS_WAIT_UNTIL([ovs-ofctl dump-ports br0 20 | grep -q 'tx pkts=1,'])
+for br in br0 br1; do
+    AT_CHECK([ovs-ofctl -O OpenFlow13 meter-stats $br meter=slowpath | grep -q 'packet_in_count:1 '])
+    AT_CHECK([ovs-appctl tnl/neigh/show | grep -q "192.0.2.93 .*aa:bb:cc:00:00:03   $br$"])
+done
+
+dnl Returning the same GARP to port 10 needs no extra learning copy.
+AT_CHECK([ovs-ofctl mod-flows br1 'in_port=9,arp,actions=output(port=40,max_len=32),IN_PORT'])
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_GARP'])
+OVS_WAIT_UNTIL([ovs-ofctl dump-ports br0 10 | grep -q 'tx pkts=3,'])
+for br in br0 br1; do
+    AT_CHECK([ovs-ofctl -O OpenFlow13 meter-stats $br meter=slowpath | grep -q 'packet_in_count:2 '])
+done
+
+dnl The packet now returns to br0 with a different MAC for the same IP.
+dnl Port 20 must learn the original MAC again after the return to port 10.
+AT_CHECK([ovs-ofctl mod-flows br0 'in_port=1,arp,actions=10,9,20'])
+AT_CHECK([ovs-ofctl mod-flows br1 'in_port=9,arp,actions=40,set_field:aa:bb:cc:00:00:04->arp_sha,IN_PORT'])
+dnl Count all three learning actions on a miss.  A cached slow-path
+dnl upcall for the ARP rewrite would charge the ingress meter only once.
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_GARP'])
+OVS_WAIT_UNTIL([ovs-ofctl dump-ports br0 20 | grep -q 'tx pkts=3,'])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep -q '192.0.2.93 .*aa:bb:cc:00:00:03   br0$'])
+AT_CHECK([ovs-ofctl -O OpenFlow13 meter-stats br0 meter=slowpath | grep -q 'packet_in_count:5 '])
+AT_CHECK([ovs-ofctl -O OpenFlow13 meter-stats br1 meter=slowpath | grep -q 'packet_in_count:3 '])
+
+dnl Only long packets return from br1 with a different MAC.  A short
+dnl packet can reuse the copy made on br0 before the length check.
+AT_CHECK([ovs-ofctl mod-flows br0 'in_port=1,arp,actions=10,9'])
+AT_DATA([length-flows], [dnl
+table=0,in_port=9,arp,actions=check_pkt_larger(100)->NXM_NX_REG0[[0]],resubmit(,1)
+table=1,arp,reg0=0,actions=IN_PORT
+table=1,arp,reg0=1,actions=set_field:aa:bb:cc:00:00:04->arp_sha,IN_PORT
+])
+AT_CHECK([ovs-ofctl -O OpenFlow13 add-flows br1 length-flows])
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_GARP' --len 64])
+OVS_WAIT_UNTIL([ovs-ofctl dump-ports br0 10 | grep -q 'tx pkts=7,'])
+AT_CHECK([ovs-ofctl -O OpenFlow13 meter-stats br0 meter=slowpath | grep -q 'packet_in_count:6 '])
+
+dnl After the branches rejoin, port 20 must learn the original MAC again
+dnl because the long packet changed the mapping on its return to br0.
+AT_CHECK([ovs-ofctl mod-flows br0 'in_port=1,arp,actions=10,9,20'])
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_GARP' --len 128])
+OVS_WAIT_UNTIL([ovs-ofctl dump-ports br0 20 | grep -q 'tx pkts=4,'])
+AT_CHECK([ovs-ofctl -O OpenFlow13 meter-stats br0 meter=slowpath | grep -q 'packet_in_count:9 '])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep -q '192.0.2.93 .*aa:bb:cc:00:00:03   br0$'])
+
+OVS_VSWITCHD_STOP
+AT_CLEANUP
+
+AT_SETUP([tunnel_push_pop - meter only the neighbor learning copy])
+
+OVS_VSWITCHD_START([add-br br1 -- set Bridge br1 datapath_type=dummy dnl
+                 -- add-port br1 p1 -- set Interface p1 type=dummy ofport_request=1 dnl
+                 -- add-port br1 to-br0 -- set Interface to-br0 type=patch options:peer=to-br1 ofport_request=9 dnl
+                 -- add-port br0 to-br1 -- set Interface to-br1 type=patch options:peer=to-br0 ofport_request=9 dnl
+                 -- add-port br0 p2 -- set Interface p2 type=dummy ofport_request=2 dnl
+                    options:tx_pcap=out.pcap dnl
+                 -- add-port br0 t1 -- set Interface t1 type=vxlan options:remote_ip=192.0.2.1])
+AT_CHECK([ovs-appctl netdev-dummy/ip4addr p2 192.0.2.10/24], [0], [OK
+])
+AT_CHECK([ovs-ofctl add-flow br1 'in_port=1,actions=9'])
+AT_CHECK([ovs-ofctl add-flow br0 'in_port=9,actions=output(port=2,max_len=32)'])
+AT_CHECK([ovs-appctl time/stop])
+m4_define([TNL_METER_REPLY], [TNL_ARP_REPLY(192.0.2.1, 192.0.2.10, aa:bb:cc:00:00:01)])
+dnl The learning copy needs the complete ARP header even when the output
+dnl port only gets the first 32 bytes.
+truncated=aa55aa550000aabbcc00000108060001080006040002aabbcc000001c0000201
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_METER_REPLY' --len 128])
+OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q 'aa:bb:cc:00:00:01'])
+OVS_WAIT_UNTIL([ovs-pcap out.pcap | grep -qx "$truncated"])
+AT_CHECK([ovs-appctl tnl/neigh/flush], [0], [OK
+])
+
+dnl The packet enters br1, but br0 owns the learning action and its meter.
+AT_CHECK([ovs-ofctl mod-flows br0 'in_port=9,actions=2'])
+AT_CHECK([ovs-ofctl -O OpenFlow13 add-meter br0 'meter=slowpath pktps burst stats bands=type=drop rate=1 burst_size=1'])
+dnl Remove the unmetered flow so the first reply consumes the meter's token.
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_METER_REPLY'])
+OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q 'aa:bb:cc:00:00:01'])
+OVS_WAIT_UNTIL([ovs-appctl dpctl/dump-flows | grep -q 'actions:sample(sample=100.0%,actions(meter(.*tnl_neigh(.*))),2'])
+
+dnl Exhaust the meter, remove the entry, and hit the cached datapath flow.
+dnl Forwarding still occurs exactly once while the cache stays empty.
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_METER_REPLY'])
+OVS_WAIT_UNTIL([test $(ovs-pcap out.pcap | wc -l) -eq 3])
+TNL_SNAPSHOT_FLOW([arp(sip=192.0.2.1,tip=192.0.2.10,op=2,.*actions:sample(.*tnl_neigh(])
+AT_CHECK([ovs-ofctl -O OpenFlow13 meter-stats br0 | grep -q 'packet_count:1 '])
+AT_CHECK([ovs-appctl tnl/neigh/flush], [0], [OK
+])
+AT_CHECK([ovs-appctl revalidator/wait])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_METER_REPLY'])
+OVS_WAIT_UNTIL([ovs-appctl dpctl/get-flow "$ufid" | grep -q "packets:$((hits + 1)),"])
+OVS_WAIT_UNTIL([test $(ovs-pcap out.pcap | wc -l) -eq 4])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep -F '192.0.2.1 '], [1])
+AT_CHECK([ovs-ofctl -O OpenFlow13 meter-stats br0 | grep -q 'packet_count:2 '])
+AT_CHECK([ovs-appctl time/warp 1000], [0], [ignore])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_METER_REPLY'])
+OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q 'aa:bb:cc:00:00:01'])
+OVS_WAIT_UNTIL([test $(ovs-pcap out.pcap | wc -l) -eq 5])
+
+dnl A cached slow-path upcall on br0 spends its only token.  Its learning
+dnl copy must still reach userspace before the meter refills.
+AT_CHECK([ovs-ofctl add-flow br0 'in_port=2,actions=debug_slow,output(port=IN_PORT,max_len=32)'])
+AT_CHECK([ovs-appctl time/warp 1000], [0], [ignore])
+AT_CHECK([ovs-appctl netdev-dummy/receive p2 'TNL_METER_REPLY'])
+TNL_SNAPSHOT_FLOW([in_port(p2).*actions(meter(\([[0-9]]*\)),userspace(.*slow_path(meter=\1,])
+AT_CHECK([ovs-appctl tnl/neigh/flush], [0], [OK
+])
+AT_CHECK([ovs-appctl time/warp 1000], [0], [ignore])
+AT_CHECK([ovs-appctl netdev-dummy/receive p2 'TNL_METER_REPLY'])
+OVS_WAIT_UNTIL([ovs-appctl dpctl/get-flow "$ufid" | grep -q "packets:$((hits + 1)),"])
+OVS_WAIT_UNTIL([ovs-appctl tnl/neigh/show | grep -q 'aa:bb:cc:00:00:01'])
+dnl Both IN_PORT outputs must be truncated, as was the first output to p2.
+OVS_WAIT_UNTIL_EQUAL([ovs-pcap out.pcap | grep -xc "$truncated"], [3])
+
+dnl Admission by br1's meter cannot spend br0's token.  With br0's meter
+dnl exhausted, the packet crosses the patch port but its copy cannot learn.
+AT_CHECK([ovs-ofctl -O OpenFlow13 add-meter br1 'meter=slowpath pktps burst stats bands=type=drop rate=1 burst_size=1'])
+AT_CHECK([ovs-ofctl mod-flows br1 'in_port=1,actions=debug_slow,9'])
+AT_CHECK([ovs-appctl revalidator/purge])
+AT_CHECK([ovs-appctl tnl/neigh/flush], [0], [OK
+])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_METER_REPLY'])
+TNL_SNAPSHOT_FLOW([in_port(p1).*actions(meter(\([[0-9]]*\)),userspace(.*slow_path(meter=\1,])
+OVS_WAIT_UNTIL([ovs-ofctl -O OpenFlow13 meter-stats br0 meter=slowpath | grep -q 'packet_count:3 '])
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'TNL_METER_REPLY'])
+OVS_WAIT_UNTIL([ovs-appctl dpctl/get-flow "$ufid" | grep -q "packets:$((hits + 1)),"])
+OVS_WAIT_UNTIL([test $(ovs-pcap out.pcap | wc -l) -eq 9])
+AT_CHECK([ovs-ofctl -O OpenFlow13 meter-stats br1 meter=slowpath | grep -q 'packet_in_count:1 '])
+OVS_WAIT_UNTIL([ovs-ofctl -O OpenFlow13 meter-stats br0 meter=slowpath | grep -q 'packet_count:4 '])
+AT_CHECK([ovs-appctl tnl/neigh/show | grep -F '192.0.2.1 '], [1])
+
+dnl STP discards the learning copy on br0.  The output that takes its place
+dnl on br1 must not be mistaken for a sample and followed by a drop.
+AT_CHECK([ovs-vsctl set Open_vSwitch . other_config:explicit-sampled-drops=true dnl
+                 -- set Bridge br0 stp_enable=true dnl
+                 -- set Port p2 other_config:stp-enable=false dnl
+                 -- set Port t1 other_config:stp-enable=false])
+AT_CHECK([ovs-ofctl mod-flows br1 'in_port=1,actions=9,IN_PORT'])
+AT_CHECK([ovs-appctl time/warp 16000 1000], [0], [ignore])
+OVS_WAIT_UNTIL([ovs-appctl stp/show br0 | grep -q 'to-br1.*learning'])
+AT_CHECK([ovs-appctl ofproto/trace ovs-dummy 'in_port(p1),TNL_METER_REPLY' --names], [0], [stdout])
+AT_CHECK([tail -1 stdout], [0], [dnl
+Datapath actions: p1
+])
+
+dnl Output to the input port by number is skipped.  Unwrapping the trailing
+dnl clone leaves the truncated output last, after the learning copy.
+AT_CHECK([ovs-ofctl mod-flows br0 'in_port=2,actions=clone(output(port=IN_PORT,max_len=32)),2'])
+AT_CHECK([ovs-appctl ofproto/trace ovs-dummy 'in_port(p2),TNL_METER_REPLY' --names], [0], [stdout])
+AT_CHECK([tail -1 stdout | grep -q '^Datapath actions: .*tnl_neigh(.*),trunc(32),p2$'])
 
 OVS_VSWITCHD_STOP
 AT_CLEANUP

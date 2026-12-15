@@ -206,6 +206,7 @@ enum upcall_type {
     SFLOW_UPCALL,               /* sFlow sample. */
     FLOW_SAMPLE_UPCALL,         /* Per-flow sampling. */
     IPFIX_UPCALL,               /* Per-bridge sampling. */
+    TNL_NEIGH_UPCALL,           /* Tunnel neighbor learning copy. */
     CONTROLLER_UPCALL           /* Destined for the controller. */
 };
 
@@ -1158,6 +1159,8 @@ classify_upcall(enum dpif_upcall_type type, const struct nlattr *userdata,
         return FLOW_SAMPLE_UPCALL;
     } else if (cookie->type == USER_ACTION_COOKIE_IPFIX) {
         return IPFIX_UPCALL;
+    } else if (cookie->type == USER_ACTION_COOKIE_TNL_NEIGH) {
+        return TNL_NEIGH_UPCALL;
     } else if (cookie->type == USER_ACTION_COOKIE_CONTROLLER) {
         return CONTROLLER_UPCALL;
     } else {
@@ -1176,6 +1179,7 @@ compose_slow_path(struct udpif *udpif, struct xlate_out *xout,
                   struct uuid *ofproto_uuid)
 {
     struct user_action_cookie cookie;
+    size_t offset, ac_offset;
     odp_port_t port;
     uint32_t pid;
 
@@ -1190,9 +1194,9 @@ compose_slow_path(struct udpif *udpif, struct xlate_out *xout,
         : odp_in_port;
     pid = dpif_port_get_pid(udpif->dpif, port);
 
-    size_t offset;
-    size_t ac_offset;
     if (meter_id != UINT32_MAX) {
+        cookie.slow_path.metered = true;
+        cookie.slow_path.meter_id = meter_id;
         /* If slowpath meter is configured, generate clone(meter, userspace)
          * action. */
         offset = nl_msg_start_nested(buf, OVS_ACTION_ATTR_SAMPLE);
@@ -1296,6 +1300,8 @@ upcall_xlate(struct udpif *udpif, struct upcall *upcall,
                   stats.tcp_flags, upcall->packet, wc, odp_actions);
 
     if (upcall->type == MISS_UPCALL) {
+        /* Account for the miss here.  For other upcalls, the original upcall
+         * or the matching datapath flow already accounted for the packet. */
         xin.resubmit_stats = &stats;
 
         if (xin.frozen_state) {
@@ -1307,12 +1313,9 @@ upcall_xlate(struct udpif *udpif, struct upcall *upcall,
             upcall->recirc = recirc_id_node_from_state(xin.frozen_state);
             upcall->have_recirc_ref = recirc_id_node_try_ref_rcu(upcall->recirc);
         }
-    } else {
-        /* For non-miss upcalls, we are either executing actions (one of which
-         * is an userspace action) for an upcall, in which case the stats have
-         * already been taken care of, or there's a flow in the datapath which
-         * this packet was accounted to.  Presumably the revalidators will deal
-         * with pushing its stats eventually. */
+    } else if (upcall->type == SLOW_PATH_UPCALL
+               && upcall->cookie.slow_path.metered) {
+        xin.admitted_meter_id = upcall->cookie.slow_path.meter_id;
     }
 
     upcall->reval_seq = seq_read(udpif->reval_seq);
@@ -1517,6 +1520,7 @@ dpif_read_actions(struct udpif *udpif, struct upcall *upcall,
     case MISS_UPCALL:
     case SLOW_PATH_UPCALL:
     case CONTROLLER_UPCALL:
+    case TNL_NEIGH_UPCALL:
     default:
         break;
     }
@@ -1537,6 +1541,11 @@ process_upcall(struct udpif *udpif, struct upcall *upcall,
     case SLOW_PATH_UPCALL:
         upcall_xlate(udpif, upcall, odp_actions, wc);
         return 0;
+
+    case TNL_NEIGH_UPCALL:
+        xlate_tnl_neigh_snoop(upcall->ofproto, &upcall->cookie.tnl_neigh_port,
+                              flow);
+        break;
 
     case SFLOW_UPCALL:
         if (upcall->sflow) {

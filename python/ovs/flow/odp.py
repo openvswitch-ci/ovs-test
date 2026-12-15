@@ -244,6 +244,9 @@ class ODPFlow(Flow):
                             )
                         ),
                         "slow_path": decode_default,
+                        "tnl_neigh": nested_kv_decoder(
+                            KVDecoders({"bridge": str, "port": str})
+                        ),
                         "flow_sample": nested_kv_decoder(
                             KVDecoders(
                                 {

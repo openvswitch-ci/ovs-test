@@ -94,16 +94,6 @@ VLOG_DEFINE_THIS_MODULE(ofproto_dpif_xlate);
  * recursive or not. */
 #define MAX_RESUBMITS (MAX_DEPTH * MAX_DEPTH)
 
-/* The structure holds an array of IP addresses assigned to a bridge and the
- * number of elements in the array. These data are mutable and are evaluated
- * when ARP or Neighbor Advertisement packets received on a native tunnel
- * port are xlated. So 'ref_cnt' and RCU are used for synchronization. */
-struct xbridge_addr {
-    struct in6_addr *addr;        /* Array of IP addresses of xbridge. */
-    int n_addr;                   /* Number of IP addresses. */
-    struct ovs_refcount ref_cnt;
-};
-
 struct xbridge {
     struct hmap_node hmap_node;   /* Node in global 'xbridges' map. */
     struct ofproto_dpif *ofproto; /* Key in global 'xbridges' map. */
@@ -128,8 +118,6 @@ struct xbridge {
 
     /* Datapath feature support. */
     struct dpif_backer_support support;
-
-    struct xbridge_addr *addr;
 };
 
 struct xbundle {
@@ -195,12 +183,23 @@ struct xport {
     struct lldp *lldp;               /* LLDP handle or null. */
 };
 
+/* The last GARP copied for learning on the current bridge and execution path.
+ * Flood outputs can share it until an action could change the mapping.
+ * A zero MAC means no earlier copy can be reused. */
+struct garp_snoop {
+    ovs_be32 ip;
+    struct eth_addr mac;
+};
+
 struct xlate_ctx {
     struct xlate_in *xin;
     struct xlate_out *xout;
 
     struct xlate_cfg *xcfg;
     const struct xbridge *xbridge;
+
+    struct garp_snoop garp;
+    struct xretained_state *saved_garps;
 
     /* Flow at the last commit. */
     struct flow base_flow;
@@ -529,7 +528,66 @@ struct xretained_state {
     struct flow old_flow;
     struct flow old_base;
     struct flow_tnl flow_tnl_mask;
+
+    struct garp_snoop garp;
+    const struct xbridge *xbridge;
+    struct xretained_state *prev_garp;
+    size_t garp_conflict;   /* Action buffer size at first conflict, or 0. */
 };
+
+struct garp_conflict {
+    struct xretained_state *state;
+    size_t offset;
+};
+
+/* A branch can drop the packet before its learning action runs.  Reuse
+ * only a copy made before the branch that still covers this bridge, even
+ * if we reached it again through a patch port. */
+static void
+xretain_garp_restore(struct xlate_ctx *ctx)
+{
+    const struct xretained_state *saved;
+
+    for (saved = ctx->saved_garps; saved; saved = saved->prev_garp) {
+        if (saved->xbridge == ctx->xbridge && !saved->garp_conflict) {
+            ctx->garp = saved->garp;
+            return;
+        }
+    }
+    ctx->garp.mac = eth_addr_zero;
+}
+
+/* Undo only conflicts introduced after 'offset'.  Keep them in 'conflicts'
+ * if the actions can still run on another path. */
+static void
+xretain_garp_rewind(struct xlate_ctx *ctx, size_t offset,
+                    struct ofpbuf *conflicts)
+{
+    struct xretained_state *state;
+
+    for (state = ctx->saved_garps; state; state = state->prev_garp) {
+        if (state->garp_conflict <= offset) {
+            continue;
+        }
+        if (conflicts) {
+            struct garp_conflict conflict = { state, state->garp_conflict };
+
+            ofpbuf_put(conflicts, &conflict, sizeof conflict);
+        }
+        state->garp_conflict = 0;
+    }
+}
+
+static void
+xretain_discard_actions(struct xlate_ctx *ctx,
+                        const struct xretained_state *saved, size_t size,
+                        uint32_t observe_offset)
+{
+    ctx->odp_actions->size = size;
+    ctx->xout->last_observe_offset = observe_offset;
+    ctx->garp = saved->garp;
+    xretain_garp_rewind(ctx, size, NULL);
+}
 
 /* The return of this function must be freed by
  * xretain_state_restore_and_free(). */
@@ -537,6 +595,14 @@ static struct xretained_state *
 xretain_state_save(struct xlate_ctx *ctx)
 {
     struct xretained_state *retained = xmalloc(sizeof *retained);
+
+    retained->garp = ctx->garp;
+    retained->garp_conflict = 0;
+    if (!eth_addr_is_zero(ctx->garp.mac)) {
+        retained->xbridge = ctx->xbridge;
+        retained->prev_garp = ctx->saved_garps;
+        ctx->saved_garps = retained;
+    }
 
     retained->old_flow = ctx->xin->flow;
     retained->old_stack = ctx->stack;
@@ -588,6 +654,10 @@ static void
 xretain_state_restore_and_free(struct xlate_ctx *ctx,
                                struct xretained_state *retained)
 {
+    if (ctx->saved_garps == retained) {
+        ctx->saved_garps = retained->prev_garp;
+    }
+
     ctx->xin->flow = retained->old_flow;
     ofpbuf_uninit(&ctx->action_set);
     ctx->action_set = retained->old_action_set;
@@ -673,7 +743,7 @@ struct xlate_bond_recirc {
 
 static void compose_output_action(struct xlate_ctx *, ofp_port_t ofp_port,
                                   const struct xlate_bond_recirc *xr,
-                                  bool is_last_action, bool truncate);
+                                  bool is_last_action, uint32_t trunc_len);
 
 static struct xbridge *xbridge_lookup(struct xlate_cfg *,
                                       const struct ofproto_dpif *);
@@ -706,8 +776,7 @@ static void xlate_xbridge_set(struct xbridge *, struct dpif *,
                               const struct dpif_lsample *,
                               const struct netflow *,
                               bool forward_bpdu, bool has_in_band,
-                              const struct dpif_backer_support *,
-                              const struct xbridge_addr *);
+                              const struct dpif_backer_support *);
 static void xlate_xbundle_set(struct xbundle *xbundle,
                               enum port_vlan_mode vlan_mode,
                               uint16_t qinq_ethtype, int vlan,
@@ -1029,56 +1098,6 @@ xlate_xport_init(struct xlate_cfg *xcfg, struct xport *xport)
                 uuid_hash(&xport->uuid));
 }
 
-static struct xbridge_addr *
-xbridge_addr_create(struct xbridge *xbridge)
-{
-    struct xbridge_addr *xbridge_addr = xbridge->addr;
-    struct in6_addr *addr = NULL, *mask = NULL;
-    struct netdev *dev;
-    int err, n_addr = 0;
-
-    err = netdev_open(xbridge->name, NULL, &dev);
-    if (!err) {
-        err = netdev_get_addr_list(dev, &addr, &mask, &n_addr);
-        if (!err) {
-            if (!xbridge->addr ||
-                n_addr != xbridge->addr->n_addr ||
-                (xbridge->addr->addr && memcmp(addr, xbridge->addr->addr,
-                                               sizeof(*addr) * n_addr))) {
-                xbridge_addr = xzalloc(sizeof *xbridge_addr);
-                xbridge_addr->addr = addr;
-                xbridge_addr->n_addr = n_addr;
-                ovs_refcount_init(&xbridge_addr->ref_cnt);
-            } else {
-                free(addr);
-            }
-            free(mask);
-        }
-        netdev_close(dev);
-    }
-
-    return xbridge_addr;
-}
-
-static struct xbridge_addr *
-xbridge_addr_ref(const struct xbridge_addr *addr_)
-{
-    struct xbridge_addr *addr = CONST_CAST(struct xbridge_addr *, addr_);
-    if (addr) {
-        ovs_refcount_ref(&addr->ref_cnt);
-    }
-    return addr;
-}
-
-static void
-xbridge_addr_unref(struct xbridge_addr *addr)
-{
-    if (addr && ovs_refcount_unref_relaxed(&addr->ref_cnt) == 1) {
-        free(addr->addr);
-        free(addr);
-    }
-}
-
 static void
 xlate_xbridge_set(struct xbridge *xbridge,
                   struct dpif *dpif,
@@ -1090,8 +1109,7 @@ xlate_xbridge_set(struct xbridge *xbridge,
                   const struct dpif_lsample *lsample,
                   const struct netflow *netflow,
                   bool forward_bpdu, bool has_in_band,
-                  const struct dpif_backer_support *support,
-                  const struct xbridge_addr *addr)
+                  const struct dpif_backer_support *support)
 {
     if (xbridge->ml != ml) {
         mac_learning_unref(xbridge->ml);
@@ -1136,11 +1154,6 @@ xlate_xbridge_set(struct xbridge *xbridge,
     if (xbridge->netflow != netflow) {
         netflow_unref(xbridge->netflow);
         xbridge->netflow = netflow_ref(netflow);
-    }
-
-    if (xbridge->addr != addr) {
-        xbridge_addr_unref(xbridge->addr);
-        xbridge->addr = xbridge_addr_ref(addr);
     }
 
     xbridge->dpif = dpif;
@@ -1239,8 +1252,7 @@ xlate_xbridge_copy(struct xbridge *xbridge)
                       xbridge->rstp, xbridge->ms, xbridge->mbridge,
                       xbridge->sflow, xbridge->ipfix, xbridge->lsample,
                       xbridge->netflow, xbridge->forward_bpdu,
-                      xbridge->has_in_band, &xbridge->support,
-                      xbridge->addr);
+                      xbridge->has_in_band, &xbridge->support);
     LIST_FOR_EACH (xbundle, list_node, &xbridge->xbundles) {
         xlate_xbundle_copy(new_xbridge, xbundle);
     }
@@ -1403,7 +1415,6 @@ xlate_ofproto_set(struct ofproto_dpif *ofproto, const char *name,
                   const struct dpif_backer_support *support)
 {
     struct xbridge *xbridge;
-    struct xbridge_addr *xbridge_addr, *old_addr;
 
     ovs_assert(new_xcfg);
 
@@ -1418,16 +1429,8 @@ xlate_ofproto_set(struct ofproto_dpif *ofproto, const char *name,
     free(xbridge->name);
     xbridge->name = xstrdup(name);
 
-    xbridge_addr = xbridge_addr_create(xbridge);
-    old_addr = xbridge->addr;
-
     xlate_xbridge_set(xbridge, dpif, ml, stp, rstp, ms, mbridge, sflow, ipfix,
-                      lsample, netflow, forward_bpdu, has_in_band, support,
-                      xbridge_addr);
-
-    if (xbridge_addr != old_addr) {
-        xbridge_addr_unref(xbridge_addr);
-    }
+                      lsample, netflow, forward_bpdu, has_in_band, support);
 }
 
 static void
@@ -1458,7 +1461,6 @@ xlate_xbridge_remove(struct xlate_cfg *xcfg, struct xbridge *xbridge)
     netflow_unref(xbridge->netflow);
     stp_unref(xbridge->stp);
     rstp_unref(xbridge->rstp);
-    xbridge_addr_unref(xbridge->addr);
     hmap_destroy(&xbridge->xports);
     free(xbridge->name);
     free(xbridge);
@@ -2719,7 +2721,7 @@ output_normal(struct xlate_ctx *ctx, const struct xbundle *out_xbundle,
     xvlan_put(&ctx->xin->flow, &out_xvlan, out_xbundle->use_priority_tags);
 
     compose_output_action(ctx, xport->ofp_port, use_recirc ? &xr : NULL,
-                          is_last_action, false);
+                          is_last_action, 0);
     memcpy(&ctx->xin->flow.vlans, &old_vlans, sizeof(old_vlans));
 }
 
@@ -3453,8 +3455,14 @@ struct compose_sample_args {
 /* Composes sample action according to 'args'. */
 static size_t
 compose_sample_action(struct xlate_ctx *ctx,
-                      const struct compose_sample_args *args)
+                      const struct compose_sample_args *args,
+                      uint32_t meter_id)
 {
+    size_t sample_offset = 0, actions_offset = 0;
+    size_t observe_offset = UINT32_MAX;
+    size_t cookie_offset = 0;
+    bool is_sample;
+
     if (args->probability == 0) {
         /* No need to generate sampling or the inner action. */
         return 0;
@@ -3463,19 +3471,11 @@ compose_sample_action(struct xlate_ctx *ctx,
     /* At least one of userspace or psample config must be provided. */
     ovs_assert(args->userspace || args->psample);
 
-    /* If the slow path meter is configured by the controller,
-     * insert a meter action before the user space action.  */
-    struct ofproto *ofproto = &ctx->xin->ofproto->up;
-    uint32_t meter_id = ofproto->slowpath_meter_id;
-    size_t observe_offset = UINT32_MAX;
-    size_t cookie_offset = 0;
-
     /* The meter action is only used to throttle userspace actions.
      * If they are not needed and the sampling rate is 100%, avoid generating
      * a sample action. */
-    bool is_sample = (args->probability < UINT32_MAX ||
-                      (args->userspace && meter_id != UINT32_MAX));
-    size_t sample_offset = 0, actions_offset = 0;
+    is_sample = args->probability < UINT32_MAX
+                || (args->userspace && meter_id != UINT32_MAX);
     if (is_sample) {
         sample_offset = nl_msg_start_nested(ctx->odp_actions,
                                             OVS_ACTION_ATTR_SAMPLE);
@@ -3494,19 +3494,23 @@ compose_sample_action(struct xlate_ctx *ctx,
     }
 
     if (args->userspace) {
+        odp_port_t odp_port;
+        uint32_t pid;
+        int res;
+
         if (meter_id != UINT32_MAX) {
             nl_msg_put_u32(ctx->odp_actions, OVS_ACTION_ATTR_METER, meter_id);
         }
 
         observe_offset = ctx->odp_actions->size;
-        odp_port_t odp_port = ofp_port_to_odp_port(
-            ctx->xbridge, ctx->xin->flow.in_port.ofp_port);
-        uint32_t pid = dpif_port_get_pid(ctx->xbridge->dpif, odp_port);
-        int res = odp_put_userspace_action(pid, &args->userspace->cookie,
-                                           sizeof args->userspace->cookie,
-                                           args->userspace->tunnel_out_port,
-                                           args->userspace->include_actions,
-                                           ctx->odp_actions, &cookie_offset);
+        odp_port = ofp_port_to_odp_port(ctx->xbridge,
+                                        ctx->xin->flow.in_port.ofp_port);
+        pid = dpif_port_get_pid(ctx->xbridge->dpif, odp_port);
+        res = odp_put_userspace_action(pid, &args->userspace->cookie,
+                                       sizeof args->userspace->cookie,
+                                       args->userspace->tunnel_out_port,
+                                       args->userspace->include_actions,
+                                       ctx->odp_actions, &cookie_offset);
         ovs_assert(res == 0);
     }
 
@@ -3549,7 +3553,8 @@ compose_sflow_action(struct xlate_ctx *ctx)
     args.probability = dpif_sflow_get_probability(sflow);
     args.userspace = &userspace;
 
-    return compose_sample_action(ctx, &args);
+    return compose_sample_action(ctx, &args,
+                                 ctx->xin->ofproto->up.slowpath_meter_id);
 }
 
 /* If flow IPFIX is enabled, make sure IPFIX flow sample action
@@ -3602,7 +3607,7 @@ compose_ipfix_action(struct xlate_ctx *ctx, odp_port_t output_odp_port)
     args.probability = dpif_ipfix_get_bridge_exporter_probability(ipfix);
     args.userspace = &userspace;
 
-    compose_sample_action(ctx, &args);
+    compose_sample_action(ctx, &args, ctx->xin->ofproto->up.slowpath_meter_id);
 }
 
 /* Fix "sample" action according to data collected while composing ODP actions,
@@ -3758,57 +3763,178 @@ tnl_route_lookup_flow(const struct xlate_ctx *ctx,
     return -ENOENT;
 }
 
-static int
-compose_table_xlate(struct xlate_ctx *ctx, const struct xport *out_dev,
-                    struct dp_packet *packet)
+static void
+xlate_send_packet_pipeline(const struct xport *out_dev,
+                           struct dp_packet *packet, int depth, int resubmits)
 {
     struct xbridge *xbridge = out_dev->xbridge;
-    ovs_version_t version = ofproto_dpif_get_tables_version(xbridge->ofproto);
     struct ofpact_output output;
+    ovs_version_t version;
     struct flow flow;
 
-    if (!xlate_resubmit_resource_check(ctx)) {
-        return 0;
-    }
-
+    version = ofproto_dpif_get_tables_version(xbridge->ofproto);
     ofpact_init(&output.ofpact, OFPACT_OUTPUT, sizeof output);
     flow_extract(packet, &flow);
     flow.in_port.ofp_port = out_dev->ofp_port;
     output.port = OFPP_TABLE;
     output.max_len = 0;
 
-    return ofproto_dpif_execute_actions__(xbridge->ofproto, version, &flow,
-                                          NULL, &output.ofpact, sizeof output,
-                                          ctx->depth + 1, ctx->resubmits,
-                                          packet);
+    ofproto_dpif_execute_actions__(xbridge->ofproto, version, &flow, NULL,
+                                   &output.ofpact, sizeof output,
+                                   depth, resubmits, packet);
 }
 
 static void
-tnl_send_nd_request(struct xlate_ctx *ctx, const struct xport *out_dev,
-                     const struct eth_addr eth_src,
-                     struct in6_addr * ipv6_src, struct in6_addr * ipv6_dst)
+tnl_send_neigh_request(const struct xport *out_dev, struct eth_addr smac,
+                       const struct in6_addr *src, const struct in6_addr *dst,
+                       int depth, int resubmits)
 {
     struct dp_packet packet;
 
     dp_packet_init(&packet, 0);
-    compose_nd_ns(&packet, true, eth_src, eth_addr_zero, ipv6_src, ipv6_dst);
-    compose_table_xlate(ctx, out_dev, &packet);
+    if (IN6_IS_ADDR_V4MAPPED(dst)) {
+        compose_arp(&packet, ARP_OP_REQUEST, smac, eth_addr_zero, true,
+                    in6_addr_get_mapped_ipv4(src),
+                    in6_addr_get_mapped_ipv4(dst));
+    } else {
+        compose_nd_ns(&packet, true, smac, eth_addr_zero, src, dst);
+    }
+    xlate_send_packet_pipeline(out_dev, &packet, depth, resubmits);
     dp_packet_uninit(&packet);
 }
 
-static void
-tnl_send_arp_request(struct xlate_ctx *ctx, const struct xport *out_dev,
-                     const struct eth_addr eth_src,
-                     ovs_be32 ip_src, ovs_be32 ip_dst)
+/* A null 'ip' matches any port address.  A solicited-node group can match
+ * several addresses with the same low 24 bits.  In that case the port
+ * receives the advertisement, but there is no unique source for a probe. */
+static bool
+xport_lookup_ip(const struct xport *port, const struct in6_addr *ip,
+                struct in6_addr *local_ip)
 {
-    struct dp_packet packet;
+    bool multicast = ip && ipv6_addr_is_multicast(ip);
+    struct in6_addr *addrs, *masks;
+    int matches = 0;
+    int n_addrs;
 
-    dp_packet_init(&packet, 0);
-    compose_arp(&packet, ARP_OP_REQUEST,
-                eth_src, eth_addr_zero, true, ip_src, ip_dst);
+    if (netdev_get_addr_list(port->netdev, &addrs, &masks, &n_addrs)) {
+        return false;
+    }
 
-    compose_table_xlate(ctx, out_dev, &packet);
-    dp_packet_uninit(&packet);
+    for (int i = 0; i < n_addrs; i++) {
+        struct in6_addr dst = addrs[i];
+
+        if (multicast) {
+            if (IN6_IS_ADDR_V4MAPPED(&addrs[i])) {
+                continue;
+            }
+            in6_addr_solicited_node(&dst, &addrs[i]);
+        }
+        if (ip && !ipv6_addr_equals(ip, &dst)) {
+            continue;
+        }
+
+        matches++;
+        if (local_ip) {
+            *local_ip = matches == 1 ? addrs[i] : in6addr_any;
+        }
+        if (!local_ip || !multicast || matches > 1) {
+            break;
+        }
+    }
+    free(addrs);
+    free(masks);
+    return matches != 0;
+}
+
+static struct xport *
+tnl_neigh_refresh_port(struct xbridge *xbridge, const char *learned_dev,
+                       const struct in6_addr *dst,
+                       const struct in6_addr *local_ip, struct in6_addr *src)
+{
+    struct xport *candidate = NULL;
+    char route_dev[IFNAMSIZ];
+    struct in6_addr gw;
+    struct xport *port;
+    int n_matches = 0;
+    bool routed;
+
+    /* A manual entry has no tunnel source or packet mark.  Prefer a direct
+     * route in the default lookup, then an unambiguous port on this bridge. */
+    routed = !learned_dev[0] && ovs_router_lookup(0, dst, route_dev, NULL, &gw)
+             && (!ipv6_addr_is_set(&gw)
+                 || ipv6_addr_equals(&gw, &in6addr_v4mapped_any)
+                 || ipv6_addr_equals(&gw, dst));
+
+    HMAP_FOR_EACH (port, ofp_node, &xbridge->xports) {
+        const char *name = netdev_get_name(port->netdev);
+
+        if (learned_dev[0] && strcmp(name, learned_dev)) {
+            continue;
+        }
+
+        if (ovs_router_get_netdev_source_address(dst, name, src)) {
+            /* An off-prefix gateway can reply to the route's local source.
+             * Reuse that address only while it belongs to the learned port. */
+            if (!learned_dev[0] || !ipv6_addr_is_set(local_ip)
+                || !xport_lookup_ip(port, local_ip, NULL)) {
+                continue;
+            }
+            *src = *local_ip;
+        }
+        if (learned_dev[0] || (routed && !strcmp(route_dev, name))) {
+            return port;
+        }
+        candidate = port;
+        n_matches++;
+    }
+
+    return n_matches == 1 ? candidate : NULL;
+}
+
+/* Sends all tunnel neighbor refresh requests queued by the cache. */
+void
+xlate_tnl_neigh_refresh(void)
+{
+    struct xlate_cfg *xcfg = ovsrcu_get(struct xlate_cfg *, &xcfgp);
+    char br_name[IFNAMSIZ], out_dev_name[IFNAMSIZ];
+    struct in6_addr dst, local_ip;
+
+    if (!xcfg) {
+        return;
+    }
+
+    while (tnl_neigh_get_refresh(br_name, out_dev_name, &dst, &local_ip)) {
+        struct xbridge *xbridge = NULL;
+        char dst_s[INET6_ADDRSTRLEN];
+        struct xport *out_dev;
+        struct xbridge *iter;
+        struct eth_addr smac;
+        struct in6_addr src;
+
+        HMAP_FOR_EACH (iter, hmap_node, &xcfg->xbridges) {
+            if (!strcmp(iter->name, br_name)) {
+                xbridge = iter;
+                break;
+            }
+        }
+
+        if (!xbridge) {
+            continue;
+        }
+
+        ipv6_string_mapped(dst_s, &dst);
+        VLOG_DBG("refreshing tunnel neighbor %s on bridge %s",
+                 dst_s, xbridge->name);
+
+        out_dev = tnl_neigh_refresh_port(xbridge, out_dev_name, &dst,
+                                         &local_ip, &src);
+        if (!out_dev || netdev_get_etheraddr(out_dev->netdev, &smac)) {
+            VLOG_DBG("no output port for tunnel neighbor %s", dst_s);
+            continue;
+        }
+
+        COVERAGE_INC(xlate_actions_neigh_sent);
+        tnl_send_neigh_request(out_dev, smac, &src, &dst, 0, 0);
+    }
 }
 
 static void
@@ -3900,10 +4026,26 @@ propagate_tunnel_data_to_flow(struct xlate_ctx *ctx, struct eth_addr dmac,
                                     is_tnl_ipv6, nw_proto);
 }
 
+/* Truncation applies to the next output, including a userspace action.
+ * Emit it after sampling so only the intended port gets the shorter packet. */
+static void
+compose_trunc_action(struct xlate_ctx *ctx, uint32_t max_len)
+{
+    if (max_len) {
+        struct ovs_action_trunc trunc = { .max_len = max_len };
+
+        nl_msg_put_unspec(ctx->odp_actions, OVS_ACTION_ATTR_TRUNC,
+                          &trunc, sizeof trunc);
+        if (!ctx->xbridge->support.trunc) {
+            ctx->xout->slow |= SLOW_ACTION;
+        }
+    }
+}
+
 static int
 native_tunnel_output(struct xlate_ctx *ctx, const struct xport *xport,
                      const struct flow *flow, odp_port_t tunnel_odp_port,
-                     bool truncate, bool is_last_action)
+                     uint32_t trunc_len, bool is_last_action)
 {
     struct netdev_tnl_build_header_params tnl_params;
     struct ovs_action_push_tnl tnl_push_data;
@@ -3990,24 +4132,11 @@ native_tunnel_output(struct xlate_ctx *ctx, const struct xport *xport,
             nh_s_ip6 = s_ip6;
         }
 
-        if (d_ip) {
-            ovs_be32 nh_s_ip;
-
-            nh_s_ip = in6_addr_get_mapped_ipv4(&nh_s_ip6);
-            tnl_send_arp_request(ctx, out_dev, smac, nh_s_ip, d_ip);
-        } else {
-            tnl_send_nd_request(ctx, out_dev, smac, &nh_s_ip6, &d_ip6);
+        if (xlate_resubmit_resource_check(ctx)) {
+            tnl_send_neigh_request(out_dev, smac, &nh_s_ip6, &d_ip6,
+                                   ctx->depth + 1, ctx->resubmits);
         }
         return err;
-    }
-
-    if (ctx->xin->xcache) {
-        struct xc_entry *entry;
-
-        entry = xlate_cache_add_entry(ctx->xin->xcache, XC_TNL_NEIGH);
-        ovs_strlcpy(entry->tnl_neigh_cache.br_name, out_dev->xbridge->name,
-                    sizeof entry->tnl_neigh_cache.br_name);
-        entry->tnl_neigh_cache.d_ipv6 = d_ip6;
     }
 
     xlate_report(ctx, OFT_DETAIL, "tunneling from "ETH_ADDR_FMT" %s"
@@ -4041,10 +4170,11 @@ native_tunnel_output(struct xlate_ctx *ctx, const struct xport *xport,
     offset = is_last_action
              ? ctx->odp_actions->size
              : nl_msg_start_nested(ctx->odp_actions, OVS_ACTION_ATTR_CLONE);
+    compose_trunc_action(ctx, trunc_len);
     odp_put_tnl_push_action(ctx->odp_actions, &tnl_push_data);
     push_action_size = ctx->odp_actions->size;
 
-    if (!truncate) {
+    if (!trunc_len) {
         const struct dpif_flow_stats *backup_resubmit_stats;
         struct xlate_cache *backup_xcache;
         struct flow_wildcards *backup_wc, wc;
@@ -4177,12 +4307,14 @@ static void
 patch_port_output(struct xlate_ctx *ctx, const struct xport *in_dev,
                   struct xport *out_dev, bool is_last_action)
 {
-    bool old_was_mpls = ctx->was_mpls;
-    struct flow *flow = &ctx->xin->flow;
-    bool old_conntrack = ctx->conntracked;
-    struct xretained_state *retained_state;
-    struct ovs_list *old_trace = ctx->xin->trace;
+    bool independent_mirrors = out_dev->xbridge != ctx->xbridge;
     ovs_version_t old_version = ctx->xin->tables_version;
+    struct ovs_list *old_trace = ctx->xin->trace;
+    mirror_mask_t old_mirrors = ctx->mirrors;
+    struct xretained_state *retained_state;
+    bool old_conntrack = ctx->conntracked;
+    struct flow *flow = &ctx->xin->flow;
+    bool old_was_mpls = ctx->was_mpls;
 
     retained_state = xretain_state_save(ctx);
 
@@ -4200,12 +4332,11 @@ patch_port_output(struct xlate_ctx *ctx, const struct xport *in_dev,
     clear_conntrack(ctx);
     ctx->xin->trace = xlate_report(ctx, OFT_BRIDGE, "bridge(\"%s\")",
                                    out_dev->xbridge->name);
-    mirror_mask_t old_mirrors = ctx->mirrors;
-    bool independent_mirrors = out_dev->xbridge != ctx->xbridge;
+    ctx->xbridge = out_dev->xbridge;
     if (independent_mirrors) {
         ctx->mirrors = 0;
+        xretain_garp_restore(ctx);
     }
-    ctx->xbridge = out_dev->xbridge;
 
     /* The bridge is now known so obtain its table version. */
     ctx->xin->tables_version
@@ -4226,16 +4357,18 @@ patch_port_output(struct xlate_ctx *ctx, const struct xport *in_dev,
         } else {
             /* Forwarding is disabled by STP and RSTP.  Let OFPP_NORMAL and
              * the learning action look at the packet, then drop it. */
+            uint32_t old_observe_offset = ctx->xout->last_observe_offset;
+            mirror_mask_t old_mirrors2 = ctx->mirrors;
             size_t old_size = ctx->odp_actions->size;
 
             xretain_base_flow_save(ctx, retained_state);
-            mirror_mask_t old_mirrors2 = ctx->mirrors;
 
             xlate_table_action(ctx, flow->in_port.ofp_port, 0, true, true,
                                false, is_last_action, clone_xlate_actions);
             ctx->mirrors = old_mirrors2;
             xretain_base_flow_restore(ctx, retained_state);
-            ctx->odp_actions->size = old_size;
+            xretain_discard_actions(ctx, retained_state, old_size,
+                                    old_observe_offset);
 
             /* Undo changes that may have been done for freezing. */
             ctx_cancel_freeze(ctx);
@@ -4243,10 +4376,11 @@ patch_port_output(struct xlate_ctx *ctx, const struct xport *in_dev,
     }
 
     ctx->xin->trace = old_trace;
+    ctx->xbridge = in_dev->xbridge;
     if (independent_mirrors) {
         ctx->mirrors = old_mirrors;
+        xretain_garp_restore(ctx);
     }
-    ctx->xbridge = in_dev->xbridge;
 
     /* Restore calling bridge's lookup version. */
     ctx->xin->tables_version = old_version;
@@ -4354,104 +4488,162 @@ check_output_prerequisites(struct xlate_ctx *ctx,
     return true;
 }
 
-/* Function verifies if destination address of received Neighbor Advertisement
- * message stored in 'flow' is correct. It should be either FF02::1:FFXX:XXXX
- * where XX:XXXX stands for the last 24 bits of 'ipv6_addr' or it should match
- * 'ipv6_addr'. */
 static bool
-is_nd_dst_correct(const struct flow *flow, const struct in6_addr *ipv6_addr)
+xport_receives_neigh_reply(const struct xport *port, const struct flow *flow,
+                           struct in6_addr *local_ip)
 {
-    const uint8_t *flow_ipv6_addr = (uint8_t *) &flow->ipv6_dst;
-    const uint8_t *addr = (uint8_t *) ipv6_addr;
+    if (is_arp(flow)) {
+        struct in6_addr dst = in6_addr_mapped_ipv4(flow->nw_dst);
 
-    return (IN6_IS_ADDR_MC_LINKLOCAL(&flow->ipv6_dst) &&
-            flow_ipv6_addr[11] == 0x01 &&
-            flow_ipv6_addr[12] == 0xff &&
-            flow_ipv6_addr[13] == addr[13] &&
-            flow_ipv6_addr[14] == addr[14] &&
-            flow_ipv6_addr[15] == addr[15]) ||
-            IN6_ARE_ADDR_EQUAL(&flow->ipv6_dst, ipv6_addr);
-}
-
-static bool
-is_neighbor_reply_matched(const struct flow *flow, struct in6_addr *ip_addr)
-{
-    return ((IN6_IS_ADDR_V4MAPPED(ip_addr) &&
-             flow->dl_type == htons(ETH_TYPE_ARP) &&
-             in6_addr_get_mapped_ipv4(ip_addr) == flow->nw_dst) ||
-            (!IN6_IS_ADDR_V4MAPPED(ip_addr) &&
-              is_nd_dst_correct(flow, ip_addr)));
-}
-
-/* Function verifies if the ARP reply or Neighbor Advertisement represented by
- * 'flow' addresses the 'xbridge' of 'ctx'. Returns true if the ARP TA or
- * neighbor discovery destination is in the list of configured IP addresses of
- * the bridge. Otherwise, it returns false. */
-static bool
-is_neighbor_reply_correct(const struct xlate_ctx *ctx, const struct flow *flow)
-{
-    bool ret = false;
-    int i;
-    struct xbridge_addr *xbridge_addr = xbridge_addr_ref(ctx->xbridge->addr);
-
-    /* Verify if 'nw_dst' of ARP or 'ipv6_dst' of ICMPV6 is in the list. */
-    for (i = 0; xbridge_addr && i < xbridge_addr->n_addr; i++) {
-        struct in6_addr *ip_addr = &xbridge_addr->addr[i];
-        if (is_neighbor_reply_matched(flow, ip_addr)) {
-            /* Found a match. */
-            ret = true;
-            break;
-        }
+        return xport_lookup_ip(port, &dst, local_ip);
+    }
+    if (IN6_IS_ADDR_V4MAPPED(&flow->ipv6_dst)
+        || !xport_lookup_ip(port, &flow->ipv6_dst, local_ip)) {
+        return false;
     }
 
-    xbridge_addr_unref(xbridge_addr);
+    /* When learning, do not let flood order select the refresh interface
+     * if another port on this bridge shares the solicited-node group. */
+    if (local_ip && ipv6_addr_is_multicast(&flow->ipv6_dst)) {
+        struct xport *other;
 
-    /* If not found in bridge's IPs, search in its ports. */
-    if (!ret) {
-        struct in6_addr *ip_addr, *mask;
-        struct xport *port;
-        int error, n_in6;
-
-        HMAP_FOR_EACH (port, ofp_node, &ctx->xbridge->xports) {
-            error = netdev_get_addr_list(port->netdev, &ip_addr,
-                                         &mask, &n_in6);
-            if (!error) {
-                ret = is_neighbor_reply_matched(flow, ip_addr);
-                free(ip_addr);
-                free(mask);
-                if (ret) {
-                   /* Found a match. */
-                   break;
-                }
+        HMAP_FOR_EACH (other, ofp_node, &port->xbridge->xports) {
+            if (other != port
+                && xport_lookup_ip(other, &flow->ipv6_dst, NULL)) {
+                *local_ip = in6addr_any;
+                break;
             }
         }
     }
-    return ret;
+    return true;
 }
 
 static bool
-xport_has_ip(const struct xport *xport)
+garp_snoop_equal(struct garp_snoop a, struct garp_snoop b)
 {
-    struct in6_addr *ip_addr, *mask;
-    int n_in6 = 0;
-
-    if (netdev_get_addr_list(xport->netdev, &ip_addr, &mask, &n_in6)) {
-        n_in6 = 0;
-    } else {
-        free(ip_addr);
-        free(mask);
-    }
-    return n_in6 ? true : false;
+    return a.ip == b.ip && eth_addr_equals(a.mac, b.mac);
 }
 
-static bool check_neighbor_reply(struct xlate_ctx *ctx, struct flow *flow)
+static void
+compose_tnl_neigh_action(struct xlate_ctx *ctx, const struct xport *port)
 {
-    if (flow->dl_type == htons(ETH_TYPE_ARP) ||
-        flow->nw_proto == IPPROTO_ICMPV6) {
-        return is_neighbor_reply_correct(ctx, flow);
+    uint32_t meter_id = ctx->xbridge->ofproto->up.slowpath_meter_id;
+    const struct flow *flow = &ctx->xin->flow;
+    struct sample_userspace_args userspace = {
+        .cookie = {
+            .type = USER_ACTION_COOKIE_TNL_NEIGH,
+            .ofp_in_port = OFPP_NONE,
+            .ofproto_uuid = ctx->xbridge->ofproto->uuid,
+        },
+        .tunnel_out_port = ODPP_NONE,
+    };
+    struct flow_wildcards *wc = ctx->wc;
+    struct compose_sample_args args = {
+        .probability = UINT32_MAX,
+        .userspace = &userspace,
+    };
+    bool garp = false;
+
+    if (is_arp(flow)) {
+        uint8_t op = FLOW_WC_GET_AND_MASK_WC(flow, wc, nw_proto);
+
+        if (op != ARP_OP_REPLY && op != ARP_OP_REQUEST) {
+            return;
+        }
+        garp = is_garp(flow, wc);
+        if ((!garp && op != ARP_OP_REPLY)
+            || eth_addr_is_zero(FLOW_WC_GET_AND_MASK_WC(flow, wc, arp_sha))) {
+            return;
+        }
+    } else if (is_nd(flow, wc) && flow->tp_src == htons(ND_NEIGHBOR_ADVERT)) {
+        /* A neighbor advertisement without a target link-layer address
+         * cannot update the cache. */
+        if (eth_addr_is_zero(FLOW_WC_GET_AND_MASK_WC(flow, wc, arp_tha))) {
+            return;
+        }
+        WC_MASK_FIELD(wc, ipv6_dst);
+    } else {
+        return;
     }
 
-    return false;
+    if (garp) {
+        struct garp_snoop snoop = { flow->nw_src, flow->arp_sha };
+
+        if (garp_snoop_equal(ctx->garp, snoop)) {
+            return;
+        }
+        ctx->garp = snoop;
+    } else {
+        if (!xport_receives_neigh_reply(port, flow, NULL)) {
+            return;
+        }
+        ctx->garp.mac = eth_addr_zero;
+        userspace.cookie.tnl_neigh_port = port->uuid;
+    }
+
+    /* The ingress meter already admitted a slow-path hit.  Across a patch
+     * port, the learning copy still goes through the other bridge's meter. */
+    if (ctx->xbridge->ofproto == ctx->xin->ofproto
+        && meter_id == ctx->xin->admitted_meter_id) {
+        meter_id = UINT32_MAX;
+    }
+    compose_sample_action(ctx, &args, meter_id);
+
+    /* A patch port can lead back to an earlier bridge.  Only a different
+     * MAC for the same neighbor on that bridge can supersede its GARP. */
+    if (is_arp(flow)) {
+        struct xretained_state *saved;
+
+        for (saved = ctx->saved_garps; saved; saved = saved->prev_garp) {
+            if (!saved->garp_conflict && saved->xbridge == ctx->xbridge
+                && saved->garp.ip == flow->nw_src
+                && !eth_addr_equals(saved->garp.mac, flow->arp_sha)) {
+                saved->garp_conflict = ctx->odp_actions->size;
+            }
+        }
+    }
+}
+
+/* The datapath already has the forwarding actions for the original.  Learn
+ * from the copy without translating or forwarding it a second time. */
+void
+xlate_tnl_neigh_snoop(struct ofproto_dpif *ofproto, const struct uuid *port_id,
+                      const struct flow *flow)
+{
+    struct in6_addr local_ip = in6addr_any;
+    const char *dev_name = NULL;
+    struct in6_addr neighbor;
+    bool directed = false;
+    struct eth_addr mac;
+
+    if (is_arp(flow)) {
+        neighbor = in6_addr_mapped_ipv4(flow->nw_src);
+        mac = flow->arp_sha;
+    } else if (is_nd(flow, NULL)
+               && flow->tp_src == htons(ND_NEIGHBOR_ADVERT)) {
+        neighbor = flow->nd_target;
+        mac = flow->arp_tha;
+    } else {
+        return;
+    }
+
+    if (!uuid_is_zero(port_id)) {
+        struct xlate_cfg *xcfg = ovsrcu_get(struct xlate_cfg *, &xcfgp);
+        struct xport *port = xport_lookup_by_uuid(xcfg, port_id);
+
+        /* The address may have moved since this action was installed. */
+        if (!port || port->xbridge->ofproto != ofproto
+            || !xport_receives_neigh_reply(port, flow, &local_ip)) {
+            return;
+        }
+        if (ipv6_addr_is_set(&local_ip)) {
+            dev_name = netdev_get_name(port->netdev);
+            directed = is_arp(flow)
+                       || !ipv6_addr_is_multicast(&flow->ipv6_dst);
+        }
+    }
+    tnl_neigh_set(ofproto->up.name, dev_name, &neighbor, mac, &local_ip,
+                  directed);
 }
 
 static bool
@@ -4468,28 +4660,26 @@ terminate_native_tunnel(struct xlate_ctx *ctx, const struct xport *xport,
      * Not performing a lookup in this case to avoid unwildcarding extra
      * flow fields (dl_dst). */
     if (ovs_native_tunneling_is_on(ctx->xbridge->ofproto)
-        && xport_has_ip(xport)) {
+        && xport_lookup_ip(xport, NULL, NULL)) {
         *tnl_port = tnl_port_map_lookup(flow, wc);
 
-        /* If no tunnel port was found and it's about an ARP or ICMPv6 packet,
-         * do tunnel neighbor snooping. */
-        if (*tnl_port == ODPP_NONE &&
-            (check_neighbor_reply(ctx, flow) || is_garp(flow, wc))) {
-            tnl_neigh_snoop(flow, wc, ctx->xbridge->name,
-                            ctx->xin->allow_side_effects);
-        } else if (*tnl_port != ODPP_NONE &&
-                   ctx->xin->allow_side_effects &&
-                   dl_type_is_ip_any(flow->dl_type)) {
+        if (*tnl_port == ODPP_NONE) {
+            compose_tnl_neigh_action(ctx, xport);
+        } else if (ctx->xin->allow_side_effects
+                   && dl_type_is_ip_any(flow->dl_type)) {
             struct eth_addr mac = flow->dl_src;
-            struct in6_addr s_ip6;
+            struct in6_addr s_ip6, d_ip6;
 
             if (flow->dl_type == htons(ETH_TYPE_IP)) {
                 in6_addr_set_mapped_ipv4(&s_ip6, flow->nw_src);
+                in6_addr_set_mapped_ipv4(&d_ip6, flow->nw_dst);
             } else {
                 s_ip6 = flow->ipv6_src;
+                d_ip6 = flow->ipv6_dst;
             }
 
-            tnl_neigh_set(ctx->xbridge->name, &s_ip6, mac);
+            tnl_neigh_set(ctx->xbridge->name, netdev_get_name(xport->netdev),
+                          &s_ip6, mac, &d_ip6, false);
         }
     }
 
@@ -4499,7 +4689,7 @@ terminate_native_tunnel(struct xlate_ctx *ctx, const struct xport *xport,
 static void
 compose_output_action__(struct xlate_ctx *ctx, ofp_port_t ofp_port,
                         const struct xlate_bond_recirc *xr, bool check_stp,
-                        bool is_last_action, bool truncate)
+                        bool is_last_action, uint32_t trunc_len)
 {
     const struct xport *xport = get_ofp_port(ctx->xbridge, ofp_port);
     struct flow_wildcards *wc = ctx->wc;
@@ -4524,6 +4714,17 @@ compose_output_action__(struct xlate_ctx *ctx, ofp_port_t ofp_port,
         return;
     }
 
+    /* Check the resolved port so that IN_PORT can be truncated too.
+     * A patch port has no datapath output to consume the truncation. */
+    if (trunc_len && xport->odp_port == ODPP_NONE) {
+        char name[OFP_MAX_PORT_NAME_LEN];
+
+        ofputil_port_to_string(ofp_port, NULL, name, sizeof name);
+        xlate_report_error(ctx, "output_trunc does not support patch port %s",
+                           name);
+        return;
+    }
+
     if (flow->packet_type == htonl(PT_ETH)) {
         /* Strip Ethernet header for legacy L3 port. */
         if (xport->pt_mode == NETDEV_PT_LEGACY_L3) {
@@ -4537,11 +4738,8 @@ compose_output_action__(struct xlate_ctx *ctx, ofp_port_t ofp_port,
     }
 
     if (xport->peer) {
-       if (truncate) {
-           xlate_report_error(ctx, "Cannot truncate output to patch port");
-       }
-       patch_port_output(ctx, xport, xport->peer, is_last_action);
-       return;
+        patch_port_output(ctx, xport, xport->peer, is_last_action);
+        return;
     }
 
     memcpy(flow_vlans, flow->vlans, sizeof flow_vlans);
@@ -4639,7 +4837,7 @@ compose_output_action__(struct xlate_ctx *ctx, ofp_port_t ofp_port,
             skip_mirrors = true;
         } else if (is_native_tunnel) {
             /* Output to native tunnel port. */
-            native_tunnel_output(ctx, xport, flow, odp_port, truncate,
+            native_tunnel_output(ctx, xport, flow, odp_port, trunc_len,
                                  is_last_action);
             ovs_assert(flow_tnl);
             flow->tunnel = *flow_tnl; /* Restore tunnel metadata. */
@@ -4647,6 +4845,7 @@ compose_output_action__(struct xlate_ctx *ctx, ofp_port_t ofp_port,
         } else if (terminate_native_tunnel(ctx, xport, flow, wc,
                                            &odp_tnl_port)) {
             /* Intercept packet to be received on native tunnel port. */
+            compose_trunc_action(ctx, trunc_len);
             nl_msg_put_odp_port(ctx->odp_actions, OVS_ACTION_ATTR_TUNNEL_POP,
                                 odp_tnl_port);
 
@@ -4655,20 +4854,11 @@ compose_output_action__(struct xlate_ctx *ctx, ofp_port_t ofp_port,
              * IPFIX action. */
             compose_ipfix_action(ctx, out_port);
 
-            /* Handle truncation of the mirrored packet. */
-            if (ctx->mirror_snaplen > 0 &&
-                    ctx->mirror_snaplen < UINT16_MAX) {
-                struct ovs_action_trunc *trunc;
-
-                trunc = nl_msg_put_unspec_uninit(ctx->odp_actions,
-                                                 OVS_ACTION_ATTR_TRUNC,
-                                                 sizeof *trunc);
-                trunc->max_len = ctx->mirror_snaplen;
-                if (!ctx->xbridge->support.trunc) {
-                    ctx->xout->slow |= SLOW_ACTION;
-                }
+            if (ctx->mirror_snaplen && ctx->mirror_snaplen < UINT16_MAX) {
+                trunc_len = trunc_len ? MIN(trunc_len, ctx->mirror_snaplen)
+                                      : ctx->mirror_snaplen;
             }
-
+            compose_trunc_action(ctx, trunc_len);
             nl_msg_put_odp_port(ctx->odp_actions,
                                 OVS_ACTION_ATTR_OUTPUT,
                                 out_port);
@@ -4700,10 +4890,10 @@ out:
 static void
 compose_output_action(struct xlate_ctx *ctx, ofp_port_t ofp_port,
                       const struct xlate_bond_recirc *xr,
-                      bool is_last_action, bool truncate)
+                      bool is_last_action, uint32_t trunc_len)
 {
     compose_output_action__(ctx, ofp_port, xr, true,
-                            is_last_action, truncate);
+                            is_last_action, trunc_len);
 }
 
 static void
@@ -5189,10 +5379,9 @@ flood_packet_to_port(struct xlate_ctx *ctx, const struct xport *xport,
 
     if (all) {
         compose_output_action__(ctx, xport->ofp_port, NULL, false,
-                                is_last_action, false);
+                                is_last_action, 0);
     } else {
-        compose_output_action(ctx, xport->ofp_port, NULL, is_last_action,
-                              false);
+        compose_output_action(ctx, xport->ofp_port, NULL, is_last_action, 0);
     }
 }
 
@@ -5384,6 +5573,8 @@ finish_freezing__(struct xlate_ctx *ctx, uint8_t table)
                                    ctx->pause->provider_meter_id,
                                    ctx->pause->controller_id);
     } else {
+        struct xretained_state *saved;
+
         if (ctx->recirc_update_dp_hash) {
             struct ovs_action_hash *act_hash;
 
@@ -5395,6 +5586,16 @@ finish_freezing__(struct xlate_ctx *ctx, uint8_t table)
             act_hash->hash_basis = ctx->dp_hash_basis;
         }
         nl_msg_put_u32(ctx->odp_actions, OVS_ACTION_ATTR_RECIRC, recirc_id);
+
+        /* A recirculated copy resumes in a separate translation.  It can
+         * learn a different MAC here or on an earlier bridge reached via
+         * a patch port before the original packet's next output. */
+        ctx->garp.mac = eth_addr_zero;
+        for (saved = ctx->saved_garps; saved; saved = saved->prev_garp) {
+            if (!saved->garp_conflict) {
+                saved->garp_conflict = ctx->odp_actions->size;
+            }
+        }
     }
 
     /* Undo changes done by freezing. */
@@ -5615,12 +5816,11 @@ xlate_delete_field(struct xlate_ctx *ctx,
  * 'is_last_action' should be true if this output is the last OpenFlow action
  * to be processed, which enables certain optimizations.
  *
- * 'truncate' should be true if the packet to be output is being truncated,
- * which suppresses certain optimizations. */
+ * 'trunc_len' limits the output length.  Zero sends the full packet. */
 static void
 xlate_output_action(struct xlate_ctx *ctx, ofp_port_t port,
                     uint16_t controller_len, bool may_packet_in,
-                    bool is_last_action, bool truncate,
+                    bool is_last_action, uint32_t trunc_len,
                     bool group_bucket_action)
 {
     ofp_port_t prev_nf_output_iface = ctx->nf_output_iface;
@@ -5630,7 +5830,7 @@ xlate_output_action(struct xlate_ctx *ctx, ofp_port_t port,
     switch (port) {
     case OFPP_IN_PORT:
         compose_output_action(ctx, ctx->xin->flow.in_port.ofp_port, NULL,
-                              is_last_action, truncate);
+                              is_last_action, trunc_len);
         break;
     case OFPP_TABLE:
         xlate_table_action(ctx, ctx->xin->flow.in_port.ofp_port,
@@ -5659,7 +5859,7 @@ xlate_output_action(struct xlate_ctx *ctx, ofp_port_t port,
     case OFPP_LOCAL:
     default:
         if (port != ctx->xin->flow.in_port.ofp_port) {
-            compose_output_action(ctx, port, NULL, is_last_action, truncate);
+            compose_output_action(ctx, port, NULL, is_last_action, trunc_len);
         } else {
             xlate_report_info(ctx, "skipping output to input port");
         }
@@ -5688,7 +5888,7 @@ xlate_output_reg_action(struct xlate_ctx *ctx,
         mf_write_subfield_flow(&or->src, &exact_sub_match_mask,
                                &ctx->wc->masks);
         xlate_output_action(ctx, u16_to_ofp(port), or->max_len,
-                            false, is_last_action, false,
+                            false, is_last_action, 0,
                             group_bucket_action);
     } else {
         xlate_report(ctx, OFT_WARN, "output port %"PRIu64" is out of range",
@@ -5698,53 +5898,28 @@ xlate_output_reg_action(struct xlate_ctx *ctx,
 
 static void
 xlate_output_trunc_action(struct xlate_ctx *ctx,
-                    ofp_port_t port, uint32_t max_len,
-                    bool is_last_action,
-                    bool group_bucket_action)
+                          const struct ofpact_output_trunc *trunc,
+                          bool is_last_action, bool group_bucket_action)
 {
-    bool support_trunc = ctx->xbridge->support.trunc;
-    struct ovs_action_trunc *trunc;
-    char name[OFP_MAX_PORT_NAME_LEN];
-
-    switch (port) {
+    switch (trunc->port) {
     case OFPP_TABLE:
     case OFPP_NORMAL:
     case OFPP_FLOOD:
     case OFPP_ALL:
     case OFPP_CONTROLLER:
-    case OFPP_NONE:
-        ofputil_port_to_string(port, NULL, name, sizeof name);
+    case OFPP_NONE: {
+        char name[OFP_MAX_PORT_NAME_LEN];
+
+        ofputil_port_to_string(trunc->port, NULL, name, sizeof name);
         xlate_report(ctx, OFT_WARN,
                      "output_trunc does not support port: %s", name);
         break;
+    }
     case OFPP_LOCAL:
     case OFPP_IN_PORT:
     default:
-        if (port != ctx->xin->flow.in_port.ofp_port) {
-            const struct xport *xport = get_ofp_port(ctx->xbridge, port);
-
-            if (xport == NULL || xport->odp_port == ODPP_NONE) {
-                /* Since truncate happens at its following output action, if
-                 * the output port is a patch port, the behavior is somehow
-                 * unpredictable.  For simplicity, disallow this case. */
-                ofputil_port_to_string(port, NULL, name, sizeof name);
-                xlate_report_error(ctx, "output_trunc does not support "
-                                   "patch port %s", name);
-                break;
-            }
-
-            trunc = nl_msg_put_unspec_uninit(ctx->odp_actions,
-                                OVS_ACTION_ATTR_TRUNC,
-                                sizeof *trunc);
-            trunc->max_len = max_len;
-            xlate_output_action(ctx, port, 0, false, is_last_action, true,
-                                group_bucket_action);
-            if (!support_trunc) {
-                ctx->xout->slow |= SLOW_ACTION;
-            }
-        } else {
-            xlate_report_info(ctx, "skipping output to input port");
-        }
+        xlate_output_action(ctx, trunc->port, 0, false, is_last_action,
+                            trunc->max_len, group_bucket_action);
         break;
     }
 }
@@ -5765,7 +5940,7 @@ xlate_enqueue_action(struct xlate_ctx *ctx,
     if (error) {
         /* Fall back to ordinary output action. */
         xlate_output_action(ctx, enqueue->port, 0, false,
-                            is_last_action, false,
+                            is_last_action, 0,
                             group_bucket_action);
         return;
     }
@@ -5780,7 +5955,7 @@ xlate_enqueue_action(struct xlate_ctx *ctx,
     /* Add datapath actions. */
     flow_priority = ctx->xin->flow.skb_priority;
     ctx->xin->flow.skb_priority = priority;
-    compose_output_action(ctx, ofp_port, NULL, is_last_action, false);
+    compose_output_action(ctx, ofp_port, NULL, is_last_action, 0);
     ctx->xin->flow.skb_priority = flow_priority;
 
     /* Update NetFlow output port. */
@@ -5840,7 +6015,7 @@ xlate_bundle_action(struct xlate_ctx *ctx,
         nxm_reg_load(&bundle->dst, ofp_to_u16(port), &ctx->xin->flow, ctx->wc);
         xlate_report_subfield(ctx, &bundle->dst);
     } else {
-        xlate_output_action(ctx, port, 0, false, is_last_action, false,
+        xlate_output_action(ctx, port, 0, false, is_last_action, 0,
                             group_bucket_action);
     }
 }
@@ -6135,7 +6310,8 @@ xlate_sample_action(struct xlate_ctx *ctx,
         return;
     }
 
-    compose_sample_action(ctx, &compose_args);
+    compose_sample_action(ctx, &compose_args,
+                          ctx->xin->ofproto->up.slowpath_meter_id);
 }
 
 /* Returns true if all datapath actions in [data, data + size) are reversible,
@@ -6279,6 +6455,11 @@ clone_xlate_actions(const struct ofpact *actions, size_t actions_len,
         xlate_action_set(ctx);
     }
     if (ctx->freezing) {
+        /* Only the clone stops for recirculation.  The original packet
+         * must continue with the actions following the clone. */
+        if (!ctx->pause) {
+            ctx->exit = false;
+        }
         finish_freezing(ctx);
     }
 
@@ -6289,6 +6470,7 @@ clone_xlate_actions(const struct ofpact *actions, size_t actions_len,
                 (char *) ctx->odp_actions->data + body_offset, body_size)) {
         size_t observe_shift = 0;
 
+        xretain_garp_restore(ctx);
         if (ctx->xbridge->support.clone) {
             nl_msg_wrap_nested(ctx->odp_actions, OVS_ACTION_ATTR_CLONE,
                                body_offset, body_size);
@@ -6306,8 +6488,8 @@ clone_xlate_actions(const struct ofpact *actions, size_t actions_len,
         } else {
             /* Datapath does not support clone.  Discard the clone body
              * since we cannot isolate its non-reversible effects. */
-            ctx->odp_actions->size = body_offset;
-            ctx->xout->last_observe_offset = old_observe_offset;
+            xretain_discard_actions(ctx, retained_state, body_offset,
+                                    old_observe_offset);
             xlate_report_error(ctx, "Failed to compose clone action");
         }
 
@@ -6835,10 +7017,17 @@ xlate_check_pkt_larger(struct xlate_ctx *ctx,
                        const struct ofpact *remaining_acts,
                        size_t remaining_acts_len)
 {
-    union mf_subvalue *value = xmalloc(sizeof *value);
-    memset(value, 0, sizeof *value);
+    union mf_subvalue *value = xzalloc(sizeof *value);
+    struct garp_conflict stub[2], *conflict;
+    struct ofpbuf conflicts = OFPBUF_STUB_INITIALIZER(stub);
+    struct xretained_state *retained_state;
+    bool old_was_mpls, old_conntracked;
+    size_t offset, offset_attr;
+    bool old_exit;
+
     if (!ctx->xbridge->support.check_pkt_len) {
         uint8_t is_pkt_larger = 0;
+
         if (ctx->xin->packet) {
             is_pkt_larger =
                 dp_packet_size(ctx->xin->packet) > check_pkt_larger->pkt_len;
@@ -6858,21 +7047,17 @@ xlate_check_pkt_larger(struct xlate_ctx *ctx,
         return;
     }
 
-    struct xretained_state *retained_state;
-
     retained_state = xretain_state_save(ctx);
-
     xlate_commit_actions(ctx);
     xretain_base_flow_save(ctx, retained_state);
 
-    bool old_was_mpls = ctx->was_mpls;
-    bool old_conntracked = ctx->conntracked;
-
-    size_t offset = nl_msg_start_nested(ctx->odp_actions,
-                                        OVS_ACTION_ATTR_CHECK_PKT_LEN);
+    old_was_mpls = ctx->was_mpls;
+    old_conntracked = ctx->conntracked;
+    offset = nl_msg_start_nested(ctx->odp_actions,
+                                 OVS_ACTION_ATTR_CHECK_PKT_LEN);
     nl_msg_put_u16(ctx->odp_actions, OVS_CHECK_PKT_LEN_ATTR_PKT_LEN,
                    check_pkt_larger->pkt_len);
-    size_t offset_attr = nl_msg_start_nested(
+    offset_attr = nl_msg_start_nested(
         ctx->odp_actions, OVS_CHECK_PKT_LEN_ATTR_ACTIONS_IF_GREATER);
     value->u8_val = 1;
     mf_write_subfield_flow(&check_pkt_larger->dst, value, &ctx->xin->flow);
@@ -6887,6 +7072,10 @@ xlate_check_pkt_larger(struct xlate_ctx *ctx,
 
     xretain_base_flow_restore(ctx, retained_state);
     xretain_flow_restore(ctx, retained_state);
+    /* A short packet skips the long packet's MAC rewrites, including
+     * those on bridges reached through patch ports. */
+    ctx->garp = retained_state->garp;
+    xretain_garp_rewind(ctx, offset, &conflicts);
     ctx->was_mpls = old_was_mpls;
     ctx->conntracked = old_conntracked;
 
@@ -6894,7 +7083,7 @@ xlate_check_pkt_larger(struct xlate_ctx *ctx,
      * then ctx->exit would be true. Reset to false so that we can
      * do flow translation for 'IF_LESS_EQUAL' case. finish_freezing()
      * would have taken care of Undoing the changes done for freeze. */
-    bool old_exit = ctx->exit;
+    old_exit = ctx->exit;
     ctx->exit = false;
 
     offset_attr = nl_msg_start_nested(
@@ -6911,6 +7100,12 @@ xlate_check_pkt_larger(struct xlate_ctx *ctx,
     nl_msg_end_nested(ctx->odp_actions, offset_attr);
     nl_msg_end_nested(ctx->odp_actions, offset);
 
+    /* Later outputs must account for a rewrite on either path. */
+    while ((conflict = ofpbuf_try_pull(&conflicts, sizeof *conflict))) {
+        conflict->state->garp_conflict = conflict->offset;
+    }
+    ofpbuf_uninit(&conflicts);
+    xretain_garp_restore(ctx);
     ctx->was_mpls = old_was_mpls;
     ctx->conntracked = old_conntracked;
     ctx->exit = old_exit;
@@ -7547,7 +7742,7 @@ do_xlate_actions(const struct ofpact *ofpacts, size_t ofpacts_len,
         case OFPACT_OUTPUT:
             xlate_output_action(ctx, ofpact_get_OUTPUT(a)->port,
                                 ofpact_get_OUTPUT(a)->max_len, true, last,
-                                false, group_bucket_action);
+                                0, group_bucket_action);
             break;
 
         case OFPACT_GROUP:
@@ -7824,9 +8019,8 @@ do_xlate_actions(const struct ofpact *ofpacts, size_t ofpacts_len,
             break;
 
         case OFPACT_OUTPUT_TRUNC:
-            xlate_output_trunc_action(ctx, ofpact_get_OUTPUT_TRUNC(a)->port,
-                                ofpact_get_OUTPUT_TRUNC(a)->max_len, last,
-                                group_bucket_action);
+            xlate_output_trunc_action(ctx, ofpact_get_OUTPUT_TRUNC(a), last,
+                                      group_bucket_action);
             break;
 
         case OFPACT_LEARN:
@@ -7969,6 +8163,7 @@ xlate_in_init(struct xlate_in *xin, struct ofproto_dpif *ofproto,
     xin->flow.actset_output = OFPP_UNSET;
     xin->packet = packet;
     xin->allow_side_effects = packet != NULL;
+    xin->admitted_meter_id = UINT32_MAX;
     xin->rule = rule;
     xin->xcache = NULL;
     xin->ofpacts = NULL;
@@ -8247,6 +8442,7 @@ xlate_tweak_odp_actions(struct xlate_ctx *ctx)
     struct ofpbuf *actions = ctx->xin->odp_actions;
     struct nlattr *last_action = NULL;
     struct nlattr *a;
+    bool check_drop;
     int left;
 
     if (!actions) {
@@ -8263,9 +8459,13 @@ xlate_tweak_odp_actions(struct xlate_ctx *ctx)
         return;
     }
 
+    check_drop = ctx->xbridge->ofproto->explicit_sampled_drops
+                 && last_observe_offset != UINT32_MAX;
+
     /* Remove the trailing clone() action, by directly embedding the nested
      * actions. */
     if (nl_attr_type(last_action) == OVS_ACTION_ATTR_CLONE) {
+        size_t len = nl_attr_get_size(last_action);
         void *dest;
 
         if (last_observe_offset != UINT32_MAX &&
@@ -8282,16 +8482,22 @@ xlate_tweak_odp_actions(struct xlate_ctx *ctx)
                           (unsigned char *) last_action -
                           (unsigned char *) actions->data);
 
-        dest = nl_msg_put_uninit(actions, nl_attr_get_size(last_action));
-        memmove(dest, nl_attr_get(last_action), nl_attr_get_size(last_action));
+        dest = nl_msg_put_uninit(actions, len);
+        memmove(dest, nl_attr_get(last_action), len);
+
+        /* The clone's first action now occupies its old offset.  A sample
+         * there may still be followed by an output. */
+        if (check_drop) {
+            NL_ATTR_FOR_EACH (a, left, dest, len) {
+                last_action = a;
+            }
+        }
     }
 
     /* If the last action of the list is an observability action, add an
      * explicit drop action so that drop statistics remain reliable. */
-    if (ctx->xbridge->ofproto->explicit_sampled_drops &&
-        last_observe_offset != UINT32_MAX &&
-        (unsigned char *) last_action == (unsigned char *) actions->data +
-                                         last_observe_offset) {
+    if (check_drop && last_action == ofpbuf_at(actions, last_observe_offset,
+                                               sizeof *last_action)) {
         put_drop_action(ctx->xbridge->ofproto, actions, XLATE_OK);
     }
 }
@@ -8617,6 +8823,7 @@ xlate_actions(struct xlate_in *xin, struct xlate_out *xout)
             if (in_port && (!xport_stp_forward_state(in_port) ||
                             !xport_rstp_forward_state(in_port))) {
                 ctx.odp_actions->size = sample_actions_len;
+                ctx.garp.mac = eth_addr_zero;
                 ctx_cancel_freeze(&ctx);
                 ofpbuf_clear(&ctx.action_set);
                 ctx.error = XLATE_FORWARDING_DISABLED;
@@ -8643,7 +8850,7 @@ xlate_actions(struct xlate_in *xin, struct xlate_out *xout)
             WC_MASK_FIELD(ctx.wc, dl_type);
             xlate_report(&ctx, OFT_DETAIL, "outputting DHCP packet "
                          "to local port for in-band control");
-            compose_output_action(&ctx, OFPP_LOCAL, NULL, false, false);
+            compose_output_action(&ctx, OFPP_LOCAL, NULL, false, 0);
         }
 
         if (user_cookie_offset) {

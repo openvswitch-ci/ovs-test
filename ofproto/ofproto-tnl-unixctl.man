@@ -52,13 +52,32 @@ the first matching rule will be selected for deletion.
 .
 .IP "\fBtnl/neigh/show\fR"
 .IP "\fBtnl/arp/show\fR"
-OVS builds ARP cache by snooping are messages. This command shows
-ARP cache table.
+Shows the tunnel neighbor cache learned from ARP and IPv6 Neighbor Discovery
+or configured with \fBtnl/neigh/set\fR.  An entry marked \fBREFRESHING\fR
+can still forward packets using its cached MAC while OVS tries to renew it.
+If the neighbor is not learned again, the entry expires at its original
+deadline.  A gratuitous ARP can update the MAC and renew the entry while
+preserving the interface and local IP learned from a directed reply.
+If a gratuitous ARP creates the entry, the refresh interface is initially
+unknown.  Incoming tunnel traffic can establish an initial refresh interface
+and local IP.  An IPv6 Neighbor Advertisement sent to a solicited-node
+group can also establish them if the group matches a single local address
+on a single bridge port.  Only a directed neighbor reply delivered to the
+port that owns its destination IP can replace them.
+.IP
+For a refresh probe, OVS chooses the address on the learned interface with
+the longest matching prefix for the neighbor.  For example, an interface
+with 192.0.2.10/24 and 192.0.2.20/28 uses 192.0.2.20 to probe 192.0.2.25.
+If source selection fails, OVS uses the stored local IP only while it is
+still assigned to that interface.
 .
 .IP "\fBtnl/neigh/set\fR \fIbridge\fR \fIip\fR \fImac\fR"
 .IP "\fBtnl/arp/set\fR \fIbridge\fR \fIip\fR \fImac\fR"
 Adds or modifies an ARP cache entry in \fIbridge\fR, mapping \fIip\fR
-to \fImac\fR.
+to \fImac\fR.  When refreshing an entry without a learned interface, OVS
+looks up a direct route to \fIip\fR without a packet mark or source address.
+If the route does not identify an eligible port on \fIbridge\fR, OVS probes
+only when exactly one port on the bridge can reach the neighbor's subnet.
 .
 .IP "\fBtnl/neigh/flush\fR"
 .IP "\fBtnl/arp/flush\fR"
@@ -66,12 +85,25 @@ Flush ARP table.
 .
 .IP "\fBtnl/neigh/aging\fR [\fIseconds\fR]"
 .IP "\fBtnl/arp/aging\fR [\fIseconds\fR]"
-Changes the aging time. The accepted values of \fIseconds\fR are
-between 1 and 3600. The new entries will get the value as specified in
-\fIseconds\fR. For the existing entries, the aging time is updated
-only if the current expiration is greater than \fIseconds\fR.
+Sets the aging interval for newly learned entries.  The interval must be
+between 1 and 3600 seconds and at least as long as the current
+retransmission interval.  Lowering it caps each existing entry's expiration
+at the time of the change plus the new interval.  Entries that would expire
+sooner keep their earlier deadline.
 .IP
 If used without arguments, it prints the current aging value.
+.
+.IP "\fBtnl/neigh/retrans_time\fR [\fImilliseconds\fR]"
+Sets the interval between neighbor requests.  With no argument, this
+command prints the current interval.  The retransmission interval may equal
+the aging interval but cannot exceed it.  A value of zero disables proactive
+refresh and creation of \fBINCOMPLETE\fR entries.  With zero, a subsequent
+packet that reaches tunnel translation for an unresolved neighbor can trigger
+another ARP request or IPv6 Neighbor Solicitation immediately.
+.IP
+Forwarding traffic using an entry does not extend its deadline.
+The first packet after expiration can be dropped while OVS resolves the
+neighbor again.
 .
 .IP "\fBtnl/egress_port_range\fR [\fInum1\fR] [\fInum2\fR]"
 Set range for UDP source port used for UDP based Tunnels. For

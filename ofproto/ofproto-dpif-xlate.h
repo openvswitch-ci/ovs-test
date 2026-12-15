@@ -93,6 +93,9 @@ struct xlate_in {
      * side-effects later via the xlate cache. */
     bool allow_side_effects;
 
+    /* Datapath meter that admitted this slow-path packet, or UINT32_MAX. */
+    uint32_t admitted_meter_id;
+
     /* The rule initiating translation or NULL. If both 'rule' and 'ofpacts'
      * are NULL, xlate_actions() will do the initial rule lookup itself. */
     struct rule_dpif *rule;
@@ -231,6 +234,9 @@ enum ofperr xlate_resume(struct ofproto_dpif *,
                          struct ofpbuf *odp_actions, enum slow_path_reason *,
                          struct flow *, struct xlate_cache *);
 int xlate_send_packet(const struct ofport_dpif *, bool oam, struct dp_packet *);
+void xlate_tnl_neigh_refresh(void);
+void xlate_tnl_neigh_snoop(struct ofproto_dpif *, const struct uuid *port,
+                           const struct flow *);
 
 void xlate_mac_learning_update(const struct ofproto_dpif *ofproto,
                                ofp_port_t in_port, struct eth_addr dl_src,

@@ -479,6 +479,10 @@ format_odp_userspace_action(struct ds *ds, const struct nlattr *attr,
                               cookie.sflow.output);
             } else if (cookie.type == USER_ACTION_COOKIE_SLOW_PATH) {
                 ds_put_cstr(ds, ",slow_path(");
+                if (cookie.slow_path.metered) {
+                    ds_put_format(ds, "meter=%"PRIu32",",
+                                  cookie.slow_path.meter_id);
+                }
                 format_flags(ds, slow_path_reason_to_string,
                              cookie.slow_path.reason, ',');
                 ds_put_format(ds, ")");
@@ -500,6 +504,11 @@ format_odp_userspace_action(struct ds *ds, const struct nlattr *attr,
                     ds_put_cstr(ds, ",egress");
                 }
                 ds_put_char(ds, ')');
+            } else if (cookie.type == USER_ACTION_COOKIE_TNL_NEIGH) {
+                ds_put_format(ds, ",tnl_neigh(bridge="UUID_FMT
+                              ",port="UUID_FMT")",
+                              UUID_ARGS(&cookie.ofproto_uuid),
+                              UUID_ARGS(&cookie.tnl_neigh_port));
             } else if (cookie.type == USER_ACTION_COOKIE_IPFIX) {
                 ds_put_format(ds, ",ipfix(output_port=");
                 odp_portno_name_format(portno_names,
@@ -1552,6 +1561,11 @@ parse_odp_userspace_action(const char *s, struct ofpbuf *actions)
             cookie.ofp_in_port = OFPP_NONE;
             cookie.ofproto_uuid = UUID_ZERO;
             cookie.slow_path.reason = 0;
+            if (ovs_scan(&s[n], "meter=%"SCNu32",%n",
+                         &cookie.slow_path.meter_id, &n1)) {
+                cookie.slow_path.metered = true;
+                n += n1;
+            }
 
             res = parse_odp_flags(&s[n], slow_path_reason_to_string,
                                   &cookie.slow_path.reason,
@@ -1593,6 +1607,22 @@ parse_odp_userspace_action(const char *s, struct ofpbuf *actions)
                 goto out;
             }
             n++;
+        } else if (ovs_scan(&s[n], ",tnl_neigh(bridge=%n", &n1)) {
+            n += n1;
+            if (!uuid_from_string_prefix(&cookie.ofproto_uuid, s + n)
+                || !ovs_scan(s + n + UUID_LEN, ",port=%n", &n1)) {
+                res = -EINVAL;
+                goto out;
+            }
+            n += UUID_LEN + n1;
+            if (!uuid_from_string_prefix(&cookie.tnl_neigh_port, s + n)
+                || s[n + UUID_LEN] != ')') {
+                res = -EINVAL;
+                goto out;
+            }
+            n += UUID_LEN + 1;
+            cookie.type = USER_ACTION_COOKIE_TNL_NEIGH;
+            cookie.ofp_in_port = OFPP_NONE;
         } else if (ovs_scan(&s[n], ",ipfix(output_port=%"SCNi32")%n",
                             &output, &n1) ) {
             n += n1;
