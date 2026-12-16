@@ -217,6 +217,52 @@ try_checkpatch \
 
 AT_CLEANUP
 
+AT_SETUP([checkpatch - mail author])
+AT_SKIP_IF([! git --version > /dev/null 2>&1])
+# The author of a mail is compared with the sign-offs as 'git am' would
+# record it: decoded, unquoted and taken from the in-body 'From:', if any.
+try_checkpatch \
+   "From: \"A. B\" <ab@example.com>
+
+    Signed-off-by: A. B <ab@example.com>"
+try_checkpatch \
+   "From: =?UTF-8?q?Jo=C3=A3o?= <j@example.com>
+
+    Signed-off-by: João <j@example.com>"
+try_checkpatch \
+   "From: =?UTF-8?q?Silva=2C_Jo=C3=A3o?= <j@example.com>
+
+    Signed-off-by: Silva, João <j@example.com>"
+try_checkpatch \
+   "From: \"A. B\" <ab@example.com>
+
+    Signed-off-by: C <c@example.com>" \
+   "ERROR: Author A. B <ab@example.com> needs to sign off."
+
+# The in-body 'From:' overrides the header and is taken as is.
+try_checkpatch \
+   "From: A <a@example.com>
+
+    From: John (Jack) Smith <j@example.com>
+
+    Signed-off-by: John (Jack) Smith <j@example.com>"
+try_checkpatch \
+   "From: A <a@example.com>
+
+    From: John (Jack) Smith <j@example.com>
+
+    Signed-off-by: A <a@example.com>" \
+   "ERROR: Author John (Jack) Smith <j@example.com> needs to sign off."
+
+# A malformed encoded word is a regular sign-off error.
+try_checkpatch \
+   "From: =?bogus?q?x?= <a@example.com>
+
+    Signed-off-by: A <a@example.com>" \
+   "ERROR: Author x <a@example.com> needs to sign off."
+
+AT_CLEANUP
+
 
 m4_define([COMMON_PATCH_HEADER], [dnl
     Author: A

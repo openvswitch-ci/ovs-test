@@ -895,7 +895,34 @@ def do_authors_exist(authors):
     return missing_authors
 
 
-def ovs_checkpatch_parse(text, filename, author=None, committer=None):
+def get_mail_author(filename):
+    # Get the author the way 'git am' would record it, i.e. from the
+    # 'From:' header or from the in-body one, decoded and unquoted, so it
+    # can be compared with the Signed-off-by tags.  Returns None if git is
+    # not available or finds no author.
+    try:
+        with open(filename, 'rb') as f:
+            info = subprocess.run(['git', 'mailinfo', '--encoding=UTF-8',
+                                   os.devnull, os.devnull],
+                                  stdin=f, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL,
+                                  check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+    name = address = None
+    for line in info.decode('utf-8', errors='replace').splitlines():
+        if line.startswith('Author: '):
+            name = line[len('Author: '):]
+        elif line.startswith('Email: '):
+            address = line[len('Email: '):]
+    if not address:
+        return None
+    return '%s <%s>' % (name or address, address)
+
+
+def ovs_checkpatch_parse(text, filename, author=None, committer=None,
+                         keep_author=False):
     global print_file_name, total_line, checking_file, \
         empty_return_check_state, missing_authors
 
@@ -1020,7 +1047,8 @@ def ovs_checkpatch_parse(text, filename, author=None, committer=None):
             elif is_committer.match(line):
                 committer = is_committer.match(line).group(2)
             elif is_author.match(line):
-                author = is_author.match(line).group(2)
+                if not keep_author:
+                    author = is_author.match(line).group(2)
             elif is_subject.match(line):
                 run_subject_checks(line, spellcheck)
             elif is_signature.match(line):
@@ -1150,9 +1178,14 @@ def ovs_checkpatch_file(filename):
     for part in mail.walk():
         if part.get_content_maintype() == 'multipart':
             continue
+    author = mail['Author']
+    mail_author = None
+    if author is None:
+        mail_author = get_mail_author(filename)
+        author = mail_author or mail['From']
     result = ovs_checkpatch_parse(part.get_payload(decode=False), filename,
-                                  mail.get('Author', mail['From']),
-                                  mail['Commit'])
+                                  author, mail['Commit'],
+                                  keep_author=mail_author is not None)
 
     if not mail['Subject'] or not mail['Subject'].strip():
         if mail['Subject']:
