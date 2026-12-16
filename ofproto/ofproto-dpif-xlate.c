@@ -58,6 +58,7 @@
 #include "openvswitch/list.h"
 #include "openvswitch/ofp-actions.h"
 #include "openvswitch/ofp-ed-props.h"
+#include "openvswitch/shash.h"
 #include "openvswitch/vlog.h"
 #include "ovs-lldp.h"
 #include "ovs-router.h"
@@ -168,6 +169,8 @@ struct xport {
 
     struct hmap_node uuid_node;      /* Node in global 'xports_uuid' map. */
     struct uuid uuid;                /* Key in global 'xports_uuid' map. */
+
+    struct shash_node *name_node;    /* In global 'xports_by_name' map. */
 
     odp_port_t odp_port;             /* Datapath port number or ODPP_NONE. */
 
@@ -627,6 +630,7 @@ struct xlate_cfg {
     struct hmap xbundles;
     struct hmap xports;
     struct hmap xports_uuid;
+    struct shash xports_by_name;  /* "struct xport"s by netdev name. */
 };
 static OVSRCU_TYPE(struct xlate_cfg *) xcfgp = OVSRCU_INITIALIZER(NULL);
 static struct xlate_cfg *new_xcfg = NULL;
@@ -715,7 +719,8 @@ static void xlate_xbundle_set(struct xbundle *xbundle,
                               enum port_priority_tags_mode,
                               const struct bond *bond, const struct lacp *lacp,
                               bool floodable, bool protected);
-static void xlate_xport_set(struct xport *xport, odp_port_t odp_port,
+static void xlate_xport_set(struct xlate_cfg *, struct xport *,
+                            odp_port_t odp_port,
                             const struct netdev *netdev, const struct cfm *cfm,
                             const struct bfd *bfd, const struct lldp *lldp,
                             int stp_port_no, const struct rstp_port *rstp_port,
@@ -1183,7 +1188,8 @@ xlate_xbundle_set(struct xbundle *xbundle,
 }
 
 static void
-xlate_xport_set(struct xport *xport, odp_port_t odp_port,
+xlate_xport_set(struct xlate_cfg *xcfg, struct xport *xport,
+                odp_port_t odp_port,
                 const struct netdev *netdev, const struct cfm *cfm,
                 const struct bfd *bfd, const struct lldp *lldp, int stp_port_no,
                 const struct rstp_port* rstp_port,
@@ -1219,8 +1225,14 @@ xlate_xport_set(struct xport *xport, odp_port_t odp_port,
     }
 
     if (xport->netdev != netdev) {
+        if (xport->name_node) {
+            shash_delete(&xcfg->xports_by_name, xport->name_node);
+        }
+
         netdev_close(xport->netdev);
         xport->netdev = netdev_ref(netdev);
+        xport->name_node = shash_add(&xcfg->xports_by_name,
+                                     netdev_get_name(netdev), xport);
     }
 }
 
@@ -1284,8 +1296,8 @@ xlate_xport_copy(struct xbridge *xbridge, struct xbundle *xbundle,
     new_xport->uuid = xport->uuid;
     xlate_xport_init(new_xcfg, new_xport);
 
-    xlate_xport_set(new_xport, xport->odp_port, xport->netdev, xport->cfm,
-                    xport->bfd, xport->lldp, xport->stp_port_no,
+    xlate_xport_set(new_xcfg, new_xport, xport->odp_port, xport->netdev,
+                    xport->cfm, xport->bfd, xport->lldp, xport->stp_port_no,
                     xport->rstp_port, xport->config, xport->state,
                     xport->is_tunnel, xport->may_enable);
 
@@ -1357,6 +1369,7 @@ xlate_txn_start(void)
     hmap_init(&new_xcfg->xbundles);
     hmap_init(&new_xcfg->xports);
     hmap_init(&new_xcfg->xports_uuid);
+    shash_init(&new_xcfg->xports_by_name);
 
     xcfg = ovsrcu_get(struct xlate_cfg *, &xcfgp);
     if (!xcfg) {
@@ -1386,6 +1399,7 @@ xlate_xcfg_free(struct xlate_cfg *xcfg)
     hmap_destroy(&xcfg->xbundles);
     hmap_destroy(&xcfg->xports);
     hmap_destroy(&xcfg->xports_uuid);
+    shash_destroy(&xcfg->xports_by_name);
     free(xcfg);
 }
 
@@ -1567,7 +1581,7 @@ xlate_ofport_set(struct ofproto_dpif *ofproto, struct ofbundle *ofbundle,
 
     ovs_assert(xport->ofp_port == ofp_port);
 
-    xlate_xport_set(xport, odp_port, netdev, cfm, bfd, lldp,
+    xlate_xport_set(new_xcfg, xport, odp_port, netdev, cfm, bfd, lldp,
                     stp_port_no, rstp_port, config, state, is_tunnel,
                     may_enable);
 
@@ -1626,6 +1640,10 @@ xlate_xport_remove(struct xlate_cfg *xcfg, struct xport *xport)
 
     hmap_remove(&xcfg->xports, &xport->hmap_node);
     hmap_remove(&xcfg->xports_uuid, &xport->uuid_node);
+    if (xport->name_node) {
+        shash_delete(&xcfg->xports_by_name, xport->name_node);
+    }
+
     hmap_remove(&xport->xbridge->xports, &xport->ofp_node);
 
     netdev_close(xport->netdev);
@@ -3714,7 +3732,6 @@ tnl_route_lookup_flow(const struct xlate_ctx *ctx,
                       struct xport **out_port)
 {
     char out_dev[IFNAMSIZ];
-    struct xbridge *xbridge;
     struct in6_addr gw;
     struct in6_addr dst;
 
@@ -3730,32 +3747,9 @@ tnl_route_lookup_flow(const struct xlate_ctx *ctx,
         *ip = dst;
     }
 
-    HMAP_FOR_EACH (xbridge, hmap_node, &ctx->xcfg->xbridges) {
-        if (!strncmp(xbridge->name, out_dev, IFNAMSIZ)) {
-            struct xport *port;
-
-            HMAP_FOR_EACH (port, ofp_node, &xbridge->xports) {
-                if (!strncmp(netdev_get_name(port->netdev), out_dev, IFNAMSIZ)) {
-                    *out_port = port;
-                    return 0;
-                }
-            }
-        }
-    }
-
-    /* If tunnel IP isn't configured on bridges, then we search all ports. */
-    HMAP_FOR_EACH (xbridge, hmap_node, &ctx->xcfg->xbridges) {
-        struct xport *port;
-
-        HMAP_FOR_EACH (port, ofp_node, &xbridge->xports) {
-            if (!strncmp(netdev_get_name(port->netdev),
-                         out_dev, IFNAMSIZ)) {
-                *out_port = port;
-                return 0;
-            }
-        }
-    }
-    return -ENOENT;
+    /* Find the port named 'out_dev', the route's device. */
+    *out_port = shash_find_data(&ctx->xcfg->xports_by_name, out_dev);
+    return *out_port ? 0 : -ENOENT;
 }
 
 static int
