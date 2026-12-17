@@ -1061,10 +1061,10 @@ NS_CHECK_EXEC([at_ns1], [ip link set p2 up])
 OVS_WAIT_UNTIL([ip -n at_ns1 link show dev p2 | grep -qw LOWER_UP])
 NS_CHECK_EXEC([at_ns1], [ip -6 addr add "fc00:2::200/64" nodad dev p2])
 
-OVS_WAIT_UNTIL([ip netns exec at_ns0 ping6 -c 1 fc00::100])
-OVS_WAIT_UNTIL([ip netns exec at_ns0 ping6 -c 1 fc00:1::100])
-OVS_WAIT_UNTIL([ip netns exec at_ns0 ping6 -c 1 fc00:2::100])
-NS_CHECK_EXEC([at_ns0], [ping6 -q -c 3 -i 0.3 -W 2 fc00:2::200 | FORMAT_PING], [0], [dnl
+OVS_WAIT_UNTIL([ip netns exec at_ns0 ping -6 -c 1 fc00::100])
+OVS_WAIT_UNTIL([ip netns exec at_ns0 ping -6 -c 1 fc00:1::100])
+OVS_WAIT_UNTIL([ip netns exec at_ns0 ping -6 -c 1 fc00:2::100])
+NS_CHECK_EXEC([at_ns0], [ping -6 -q -c 3 -i 0.3 -W 2 fc00:2::200 | FORMAT_PING], [0], [dnl
 3 packets transmitted, 3 received, 0% packet loss, time 0ms
 ])
 
