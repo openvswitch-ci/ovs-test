@@ -204,6 +204,26 @@
         </p>
       </column>
 
+      <column name="other_config" key="max-resubmits"
+              type='{"type": "integer",
+                     "minInteger": 4096, "maxInteger": 65536}'>
+        <p>
+          The maximum number of <code>resubmit</code> actions that a single
+          flow translation may execute, counted as described under ``Too many
+          resubmits'' in <code>ovs-actions</code>(7).  Translation of a packet
+          that exceeds the limit fails and the packet is dropped.
+        </p>
+        <p>
+          Pipelines that flood a packet to many ports through a resubmit
+          chain per port may need a higher limit.  Higher values allow more
+          work per packet in the handler and revalidator threads.  Values
+          outside the allowed range are clamped.
+        </p>
+        <p>
+          The default is 4096.
+        </p>
+      </column>
+
       <column name="other_config" key="min-revalidate-pps"
               type='{"type": "integer", "minInteger": 0}'>
         <p>

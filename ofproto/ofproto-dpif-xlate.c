@@ -90,9 +90,9 @@ VLOG_DEFINE_THIS_MODULE(ofproto_dpif_xlate);
  * Outputs to patch ports and to groups also count against the depth limit. */
 #define MAX_DEPTH 64
 
-/* Maximum number of resubmit actions in a flow translation, whether they are
- * recursive or not. */
-#define MAX_RESUBMITS (MAX_DEPTH * MAX_DEPTH)
+/* The maximum number of resubmit actions in a flow translation, whether they
+ * are recursive or not, is configurable with other_config:max-resubmits,
+ * OFPROTO_MAX_RESUBMITS_DEFAULT by default. */
 
 /* The structure holds an array of IP addresses assigned to a bridge and the
  * number of elements in the array. These data are mutable and are evaluated
@@ -253,7 +253,7 @@ struct xlate_ctx {
      * that have been executed.  Returning from a resubmit does not affect this
      * counter.  Thus, this limits the amount of work that a particular
      * translation can perform.  Translation aborts when 'resubmits' exceeds
-     * MAX_RESUBMITS (which is much larger than MAX_DEPTH).
+     * the bridge's 'max_resubmits' (which is much larger than MAX_DEPTH).
      */
     int depth;                  /* Current resubmit nesting depth. */
     int resubmits;              /* Total number of resubmits. */
@@ -4738,8 +4738,9 @@ xlate_resubmit_resource_check(struct xlate_ctx *ctx)
     if (ctx->depth >= MAX_DEPTH) {
         xlate_report_error(ctx, "over max translation depth %d", MAX_DEPTH);
         ctx->error = XLATE_RECURSION_TOO_DEEP;
-    } else if (ctx->resubmits >= MAX_RESUBMITS) {
-        xlate_report_error(ctx, "over %d resubmit actions", MAX_RESUBMITS);
+    } else if (ctx->resubmits >= ctx->xbridge->ofproto->max_resubmits) {
+        xlate_report_error(ctx, "over %u resubmit actions",
+                           ctx->xbridge->ofproto->max_resubmits);
         ctx->error = XLATE_TOO_MANY_RESUBMITS;
     } else if (ctx->odp_actions->size > UINT16_MAX) {
         xlate_report_error(ctx, "resubmits yielded over 64 kB of actions");

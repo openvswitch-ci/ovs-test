@@ -310,6 +310,7 @@ struct ovs_mutex ofproto_mutex = OVS_MUTEX_INITIALIZER;
 unsigned ofproto_flow_limit = OFPROTO_FLOW_LIMIT_DEFAULT;
 unsigned ofproto_max_idle = OFPROTO_MAX_IDLE_DEFAULT;
 unsigned ofproto_max_revalidator = OFPROTO_MAX_REVALIDATOR_DEFAULT;
+unsigned ofproto_max_resubmits = OFPROTO_MAX_RESUBMITS_DEFAULT;
 unsigned ofproto_min_revalidate_pps = OFPROTO_MIN_REVALIDATE_PPS_DEFAULT;
 unsigned ofproto_offloaded_stats_delay = OFPROTO_OFFLOADED_STATS_DELAY;
 bool ofproto_explicit_sampled_drops = OFPROTO_EXPLICIT_SAMPLED_DROPS_DEFAULT;
@@ -720,6 +721,17 @@ ofproto_set_max_revalidator(unsigned max_revalidator)
     if (max_revalidator >= 100) {
         ofproto_max_revalidator = max_revalidator;
     }
+}
+
+/* Sets the maximum number of resubmit actions in a single flow translation.
+ * Values are clamped to [OFPROTO_MAX_RESUBMITS_DEFAULT,
+ * OFPROTO_MAX_RESUBMITS_MAX]. */
+void
+ofproto_set_max_resubmits(unsigned max_resubmits)
+{
+    ofproto_max_resubmits = MIN(MAX(max_resubmits,
+                                    OFPROTO_MAX_RESUBMITS_DEFAULT),
+                                OFPROTO_MAX_RESUBMITS_MAX);
 }
 
 /* Set minimum pps that flow must have in order to be revalidated when

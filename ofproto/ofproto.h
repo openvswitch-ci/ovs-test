@@ -325,6 +325,8 @@ int ofproto_port_dump_done(struct ofproto_port_dump *);
 #define OFPROTO_FLOW_LIMIT_DEFAULT 200000
 #define OFPROTO_MAX_IDLE_DEFAULT 10000 /* ms */
 #define OFPROTO_MAX_REVALIDATOR_DEFAULT 500 /* ms */
+#define OFPROTO_MAX_RESUBMITS_DEFAULT 4096 /* MAX_DEPTH * MAX_DEPTH. */
+#define OFPROTO_MAX_RESUBMITS_MAX 65536
 #define OFPROTO_MIN_REVALIDATE_PPS_DEFAULT 5
 #define OFPROTO_OFFLOADED_STATS_DELAY 2000 /* ms */
 #define OFPROTO_EXPLICIT_SAMPLED_DROPS_DEFAULT false
@@ -356,6 +358,7 @@ void ofproto_set_bundle_idle_timeout(unsigned timeout);
 void ofproto_set_flow_limit(unsigned limit);
 void ofproto_set_max_idle(unsigned max_idle);
 void ofproto_set_max_revalidator(unsigned max_revalidator);
+void ofproto_set_max_resubmits(unsigned max_resubmits);
 void ofproto_set_min_revalidate_pps(unsigned min_revalidate_pps);
 void ofproto_set_offloaded_stats_delay(unsigned offloaded_stats_delay);
 void ofproto_set_forward_bpdu(struct ofproto *, bool forward_bpdu);

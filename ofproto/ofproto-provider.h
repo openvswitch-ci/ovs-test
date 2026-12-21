@@ -539,6 +539,9 @@ extern unsigned ofproto_max_idle;
  * Revalidator timeout is a minimum of max_idle and max_revalidator values. */
 extern unsigned ofproto_max_revalidator;
 
+/* Maximum number of resubmit actions in a single flow translation. */
+extern unsigned ofproto_max_resubmits;
+
 /* Minimum pps that flow must have in order to be revalidated when revalidation
  * duration exceeds half of max-revalidator config variable. */
 extern unsigned ofproto_min_revalidate_pps;

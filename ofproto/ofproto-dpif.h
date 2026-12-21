@@ -360,6 +360,8 @@ struct ofproto_dpif {
                                    * switch connection. */
     bool explicit_sampled_drops;  /* If explicit drop actions must added after
                                    * trailing sample actions. */
+    unsigned max_resubmits;       /* Maximum number of resubmits in a single
+                                   * flow translation. */
 };
 
 struct ofproto_dpif *ofproto_dpif_lookup_by_name(const char *name);

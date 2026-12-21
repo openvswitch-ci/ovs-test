@@ -876,6 +876,9 @@ bridge_reconfigure(const struct ovsrec_open_vswitch *ovs_cfg)
     ofproto_set_max_revalidator(smap_get_uint(&ovs_cfg->other_config,
                                              "max-revalidator",
                                              OFPROTO_MAX_REVALIDATOR_DEFAULT));
+    ofproto_set_max_resubmits(smap_get_uint(&ovs_cfg->other_config,
+                                            "max-resubmits",
+                                            OFPROTO_MAX_RESUBMITS_DEFAULT));
     ofproto_set_min_revalidate_pps(
         smap_get_uint(&ovs_cfg->other_config, "min-revalidate-pps",
                      OFPROTO_MIN_REVALIDATE_PPS_DEFAULT));

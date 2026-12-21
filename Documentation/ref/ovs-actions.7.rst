@@ -164,9 +164,10 @@ Recursion too deep
 
 Too many resubmits
   Open vSwitch limits the total number of ``resubmit`` actions that a given
-  packet can execute to 4,096.  For this purpose, ``goto_table`` instructions
-  and output to the ``table`` port are treated like ``resubmit``.  This limits
-  the amount of time to process a single packet.
+  packet can execute to 4,096 by default (see ``other_config:max-resubmits``
+  in ``ovs-vswitchd.conf.db``\(5)).  For this purpose, ``goto_table``
+  instructions and output to the ``table`` port are treated like
+  ``resubmit``.  This limits the amount of time to process a single packet.
 
   Unlike the limit on recursion depth, the limit on resubmits counts all
   resubmits, regardless of direction.

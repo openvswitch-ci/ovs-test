@@ -1838,6 +1838,7 @@ construct(struct ofproto *ofproto_)
     ofproto->ams_seq = seq_create();
     ofproto->ams_seqno = seq_read(ofproto->ams_seq);
     ofproto->explicit_sampled_drops = false;
+    ofproto->max_resubmits = OFPROTO_MAX_RESUBMITS_DEFAULT;
 
 
     SHASH_FOR_EACH_SAFE (node, &init_ofp_ports) {
@@ -2116,6 +2117,13 @@ run(struct ofproto *ofproto_)
 
     if (ofproto->explicit_sampled_drops != ofproto_explicit_sampled_drops) {
         ofproto->explicit_sampled_drops = ofproto_explicit_sampled_drops;
+        ofproto->backer->need_revalidate = REV_RECONFIGURE;
+    }
+
+    /* Datapath flows installed for packets that hit the old limit must be
+     * translated again. */
+    if (ofproto->max_resubmits != ofproto_max_resubmits) {
+        ofproto->max_resubmits = ofproto_max_resubmits;
         ofproto->backer->need_revalidate = REV_RECONFIGURE;
     }
     return 0;

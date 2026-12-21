@@ -12362,6 +12362,66 @@ AT_CHECK([grep -c 'over 4096 resubmit actions' stdout], [0], [1
 OVS_VSWITCHD_STOP(["/over.*resubmit actions/d"])
 AT_CLEANUP
 
+AT_SETUP([ofproto-dpif - other_config:max-resubmits])
+OVS_VSWITCHD_START
+add_of_ports br0 1
+dnl 64 resubmits from table 0 to table 1, each of them doing 64 resubmits
+dnl to table 2: 64 + 64 * 64 = 4160 resubmits, above the default limit.
+(printf 'table=0, actions='
+ for i in `seq 1 64`; do printf 'resubmit(,1),'; done
+ echo 'local'
+ printf 'table=1, actions='
+ for i in `seq 1 63`; do printf 'resubmit(,2),'; done
+ echo 'resubmit(,2)'
+ echo 'table=2, actions=') > flows
+AT_CHECK([ovs-ofctl add-flows br0 flows])
+
+AT_CHECK([ovs-appctl -vpoll_loop:off ofproto/trace br0 'in_port=1'],
+         [0], [stdout])
+AT_CHECK([tail -1 stdout], [0],
+  [Translation failed (Too many resubmits), packet is dropped.
+])
+AT_CHECK([grep -c 'over 4096 resubmit actions' stdout], [0], [1
+])
+
+dnl A received packet installs a drop datapath flow.
+AT_CHECK([ovs-appctl netdev-dummy/receive p1 'in_port(1),eth(src=50:54:00:00:00:01,dst=50:54:00:00:00:02),eth_type(0x1234)'])
+OVS_WAIT_UNTIL([ovs-appctl dpctl/dump-flows | grep -q 'actions:drop'])
+
+dnl Raising the limit lets the same translation complete, and the installed
+dnl datapath flow is revalidated.
+AT_CHECK([ovs-vsctl set Open_vSwitch . other_config:max-resubmits=8192])
+AT_CHECK([ovs-appctl -vpoll_loop:off ofproto/trace br0 'in_port=1'],
+         [0], [stdout])
+AT_CHECK([tail -1 stdout], [0], [Datapath actions: 100
+])
+OVS_WAIT_UNTIL([ovs-appctl dpctl/dump-flows | grep -q 'eth_type(0x1234).*actions:100'])
+
+dnl Values above the maximum are clamped to it.
+AT_CHECK([ovs-vsctl set Open_vSwitch . other_config:max-resubmits=1000000])
+AT_CHECK([ovs-appctl -vpoll_loop:off ofproto/trace br0 'in_port=1'],
+         [0], [stdout])
+AT_CHECK([tail -1 stdout], [0], [Datapath actions: 100
+])
+
+dnl Values below the default are clamped to the default.
+AT_CHECK([ovs-vsctl set Open_vSwitch . other_config:max-resubmits=100])
+AT_CHECK([ovs-appctl -vpoll_loop:off ofproto/trace br0 'in_port=1'],
+         [0], [stdout])
+AT_CHECK([grep -c 'over 4096 resubmit actions' stdout], [0], [1
+])
+
+dnl Removing the option restores the default.
+AT_CHECK([ovs-vsctl set Open_vSwitch . other_config:max-resubmits=8192])
+AT_CHECK([ovs-vsctl remove Open_vSwitch . other_config max-resubmits])
+AT_CHECK([ovs-appctl -vpoll_loop:off ofproto/trace br0 'in_port=1'],
+         [0], [stdout])
+AT_CHECK([grep -c 'over 4096 resubmit actions' stdout], [0], [1
+])
+OVS_VSWITCHD_STOP(["/over.*resubmit actions/d
+/ofproto_dpif_upcall/d"])
+AT_CLEANUP
+
 AT_SETUP([ofproto-dpif - too many output actions])
 OVS_VSWITCHD_START
 add_of_ports br0 1
