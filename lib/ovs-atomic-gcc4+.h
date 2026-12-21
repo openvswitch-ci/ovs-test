@@ -99,6 +99,7 @@ atomic_signal_fence(memory_order order)
         if (IS_LOCKLESS_ATOMIC(*src__)) {               \
             atomic_thread_fence_if_seq_cst(ORDER);      \
             *dst__ = *(typeof(*(SRC)) volatile *)src__; \
+            atomic_thread_fence(ORDER);                 \
         } else {                                        \
             atomic_read_locked(src__, dst__);           \
         }                                               \
@@ -127,8 +128,18 @@ atomic_signal_fence(memory_order order)
 #define atomic_compare_exchange_weak_explicit   \
     atomic_compare_exchange_strong_explicit
 
-#define atomic_exchange_explicit(DST, SRC, ORDER) \
-    __sync_lock_test_and_set(DST, SRC)
+#define atomic_exchange_explicit(DST, SRC, ORDER)               \
+    ({                                                          \
+        memory_order order__ = (ORDER);                         \
+        typeof(*(DST)) old__;                                   \
+                                                                \
+        if (order__ > memory_order_acquire) {                   \
+            atomic_thread_fence(order__);                       \
+        }                                                       \
+        old__ = __sync_lock_test_and_set((DST), (SRC));         \
+        atomic_thread_fence_if_seq_cst(order__);                \
+        old__;                                                  \
+    })
 #define atomic_exchange(DST, SRC) \
     atomic_exchange_explicit(DST, SRC, memory_order_seq_cst)
 
