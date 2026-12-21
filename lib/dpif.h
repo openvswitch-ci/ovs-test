@@ -674,6 +674,10 @@ struct dpif_flow_put {
 
     /* Output. */
     struct dpif_flow_stats *stats;  /* Optional flow statistics. */
+    bool offload_deferred;          /* True if the offload provider requires a
+                                     * prerequisite flow to be programmed
+                                     * first.  Should be retried when the
+                                     * offload change_seq advances. */
 };
 
 /* Delete a flow.

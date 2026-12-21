@@ -1043,6 +1043,7 @@ dpif_flow_put(struct dpif *dpif, enum dpif_flow_put_flags flags,
     op.flow_put.ufid = ufid;
     op.flow_put.pmd_id = pmd_id;
     op.flow_put.stats = stats;
+    op.flow_put.offload_deferred = false;
 
     opp = &op;
     dpif_operate(dpif, &opp, 1, DPIF_OFFLOAD_AUTO);

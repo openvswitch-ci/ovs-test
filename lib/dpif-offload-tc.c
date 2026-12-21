@@ -505,6 +505,7 @@ tc_parse_flow_put(struct tc_offload *offload_tc, struct dpif *dpif,
     size_t left;
     int err;
 
+    info.offload_deferred = false;
     info.tc_modify_flow_deleted = false;
     info.tc_modify_flow = false;
 
@@ -615,6 +616,9 @@ out:
         }
     }
 
+    if (info.offload_deferred) {
+        put->offload_deferred = true;
+    }
     return err;
 }
 
