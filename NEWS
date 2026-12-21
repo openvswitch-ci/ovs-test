@@ -21,6 +21,9 @@ Post-v4.0.0
    - ovs-vswitchd:
      * Mirror filters now accept masked fields, e.g. "ip,nw_src=10.0.0.0/24"
        in the "filter" column of the Mirror table.
+     * New 'other_config:mgmt-inactivity-probe' option in the Bridge table
+       to configure the inactivity probe interval of the bridge management
+       connection (<bridge>.mgmt), which was previously fixed at 60 seconds.
    - IPsec:
      * Restricted characters in custom 'ipsec_*' options.  Double quotes are
        not allowed, use '{...}' for values with spaces in Libreswan.

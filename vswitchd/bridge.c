@@ -262,6 +262,10 @@ static uint64_t last_ifaces_changed;
 #define BRIDGE_CONTROLLER_PACKET_QUEUE_MIN_SIZE 1
 #define BRIDGE_CONTROLLER_PACKET_QUEUE_MAX_SIZE 512
 
+/* Default inactivity probe interval, in milliseconds, for the bridge's
+ * management controller connection ("punix:<rundir>/<bridge>.mgmt"). */
+#define BRIDGE_MGMT_INACTIVITY_PROBE_DEFAULT 60000
+
 static void add_del_bridges(const struct ovsrec_open_vswitch *);
 static void bridge_run__(void);
 static void bridge_create(const struct ovsrec_bridge *);
@@ -1422,6 +1426,22 @@ bridge_get_controller_queue_size(struct bridge *br,
     }
 
     return queue_size;
+}
+
+/* Returns the inactivity probe interval, in seconds, to use for the
+ * management controller connection of 'br'.  0 disables the probe. */
+static int
+bridge_get_mgmt_probe_interval(struct bridge *br)
+{
+    int probe = smap_get_int(&br->cfg->other_config, "mgmt-inactivity-probe",
+                             BRIDGE_MGMT_INACTIVITY_PROBE_DEFAULT);
+    if (probe < 0) {
+        probe = BRIDGE_MGMT_INACTIVITY_PROBE_DEFAULT;
+    }
+
+    return (!probe ? 0
+            : probe < 1000 ? 1
+            : probe / 1000);
 }
 
 /* Set NetFlow configuration on 'br'. */
@@ -4007,7 +4027,7 @@ bridge_configure_remotes(struct bridge *br,
     struct ofproto_controller *oc = xmalloc(sizeof *oc);
     *oc = (struct ofproto_controller) {
         .type = OFCONN_SERVICE,
-        .probe_interval = 60,
+        .probe_interval = bridge_get_mgmt_probe_interval(br),
         .band = OFPROTO_OUT_OF_BAND,
         .enable_async_msgs = true,
         .allowed_versions = bridge_get_allowed_versions(br),
