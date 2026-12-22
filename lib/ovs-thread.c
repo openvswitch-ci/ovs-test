@@ -585,7 +585,7 @@ ovsthread_stats_init(struct ovsthread_stats *stats)
 
     ovs_mutex_init(&stats->mutex);
     for (i = 0; i < ARRAY_SIZE(stats->buckets); i++) {
-        stats->buckets[i] = NULL;
+        atomic_init(&stats->buckets[i], NULL);
     }
 }
 
@@ -600,12 +600,17 @@ ovsthread_stats_bucket_get(struct ovsthread_stats *stats,
                            void *(*new_bucket)(void))
 {
     unsigned int idx = ovsthread_id_self() & (ARRAY_SIZE(stats->buckets) - 1);
-    void *bucket = stats->buckets[idx];
+    void *bucket;
+
+    atomic_read_explicit(&stats->buckets[idx], &bucket, memory_order_acquire);
     if (!bucket) {
         ovs_mutex_lock(&stats->mutex);
-        bucket = stats->buckets[idx];
+        atomic_read_explicit(&stats->buckets[idx], &bucket,
+                             memory_order_relaxed);
         if (!bucket) {
-            bucket = stats->buckets[idx] = new_bucket();
+            bucket = new_bucket();
+            atomic_store_explicit(&stats->buckets[idx], bucket,
+                                  memory_order_release);
         }
         ovs_mutex_unlock(&stats->mutex);
     }
@@ -616,7 +621,12 @@ size_t
 ovs_thread_stats_next_bucket(const struct ovsthread_stats *stats, size_t i)
 {
     for (; i < ARRAY_SIZE(stats->buckets); i++) {
-        if (stats->buckets[i]) {
+        void *bucket;
+
+        atomic_read_explicit(
+            &CONST_CAST(struct ovsthread_stats *, stats)->buckets[i],
+            &bucket, memory_order_relaxed);
+        if (bucket) {
             break;
         }
     }

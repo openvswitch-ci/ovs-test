@@ -487,7 +487,7 @@ ovsthread_id_self(void)
 
 struct ovsthread_stats {
     struct ovs_mutex mutex;
-    void *volatile buckets[16];
+    ATOMIC(void *) buckets[16];
 };
 
 void ovsthread_stats_init(struct ovsthread_stats *);
@@ -499,7 +499,9 @@ void *ovsthread_stats_bucket_get(struct ovsthread_stats *,
 #define OVSTHREAD_STATS_FOR_EACH_BUCKET(BUCKET, IDX, STATS)             \
     for ((IDX) = ovs_thread_stats_next_bucket(STATS, 0);                \
          ((IDX) < ARRAY_SIZE((STATS)->buckets)                          \
-          ? ((BUCKET) = (STATS)->buckets[IDX], true)                    \
+          ? (atomic_read_explicit(                                      \
+                 &CONST_CAST(struct ovsthread_stats *, STATS)->buckets[IDX], \
+                 &(BUCKET), memory_order_acquire), true)                \
           : false);                                                     \
          (IDX) = ovs_thread_stats_next_bucket(STATS, (IDX) + 1))
 size_t ovs_thread_stats_next_bucket(const struct ovsthread_stats *, size_t);
