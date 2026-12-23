@@ -52,11 +52,20 @@ VLOG_DEFINE_THIS_MODULE(dpif_netlink_rtnl);
 #ifndef IFLA_GENEVE_MAX
 #define IFLA_GENEVE_MAX 0
 #endif
-#if IFLA_GENEVE_MAX < 10
+#if IFLA_GENEVE_MAX < 15
 #define IFLA_GENEVE_PORT 5
 #define IFLA_GENEVE_COLLECT_METADATA 6
 #define IFLA_GENEVE_UDP_ZERO_CSUM6_RX 10
+#define IFLA_GENEVE_PORT_RANGE 15
 #endif
+
+/* Mirrors struct ifla_geneve_port_range from <linux/if_link.h> so OVS can
+ * build against older kernel headers predating IFLA_GENEVE_PORT_RANGE. */
+struct geneve_port_range {
+    ovs_be16 low;
+    ovs_be16 high;
+};
+BUILD_ASSERT_DECL(sizeof(struct geneve_port_range) == 4);
 
 #ifndef IFLA_BAREUDP_MAX
 #define IFLA_BAREUDP_MAX 0
@@ -69,6 +78,11 @@ VLOG_DEFINE_THIS_MODULE(dpif_netlink_rtnl);
 #endif
 
 #define BAREUDP_SRCPORT_MIN 49153
+
+/* Match the userspace datapath default UDP tunnel source port range
+ * (netdev-native-tnl.c) so outer sport does not collide with dport 6081. */
+#define GENEVE_SRC_PORT_MIN 32768
+#define GENEVE_SRC_PORT_MAX 61000
 
 static const struct nl_policy rtlink_policy[] = {
     [IFLA_LINKINFO] = { .type = NL_A_NESTED },
@@ -92,6 +106,10 @@ static const struct nl_policy geneve_policy[] = {
     [IFLA_GENEVE_COLLECT_METADATA] = { .type = NL_A_FLAG },
     [IFLA_GENEVE_UDP_ZERO_CSUM6_RX] = { .type = NL_A_U8 },
     [IFLA_GENEVE_PORT] = { .type = NL_A_U16 },
+    [IFLA_GENEVE_PORT_RANGE] = { .type = NL_A_UNSPEC,
+                                 .min_len = sizeof(struct geneve_port_range),
+                                 .max_len = sizeof(struct geneve_port_range),
+                                 .optional = true },
 };
 static const struct nl_policy bareudp_policy[] = {
     [IFLA_BAREUDP_PORT] = { .type = NL_A_U16 },
@@ -255,6 +273,30 @@ dpif_netlink_rtnl_geneve_verify(const struct netdev_tunnel_config *tnl_cfg,
                 != nl_attr_get_be16(geneve[IFLA_GENEVE_PORT]))) {
             err = EINVAL;
         }
+        if (!err) {
+            if (geneve[IFLA_GENEVE_PORT_RANGE]) {
+                const struct geneve_port_range *ports =
+                    nl_attr_get(geneve[IFLA_GENEVE_PORT_RANGE]);
+                uint16_t low = ntohs(ports->low);
+                uint16_t high = ntohs(ports->high);
+
+                if (low != GENEVE_SRC_PORT_MIN
+                    || high != GENEVE_SRC_PORT_MAX) {
+                    static struct vlog_rate_limit rl =
+                        VLOG_RATE_LIMIT_INIT(1, 5);
+
+                    VLOG_WARN_RL(&rl, "Existing Geneve device uses source "
+                                 "port range %"PRIu16"-%"PRIu16", expected "
+                                 "%u-%u; keeping existing device",
+                                 low, high, GENEVE_SRC_PORT_MIN,
+                                 GENEVE_SRC_PORT_MAX);
+                }
+            } else {
+                VLOG_INFO_ONCE("Kernel does not report "
+                               "IFLA_GENEVE_PORT_RANGE; using kernel default "
+                               "Geneve source port range");
+            }
+        }
     }
 
     return err;
@@ -388,11 +430,19 @@ dpif_netlink_rtnl_create(const struct netdev_tunnel_config *tnl_cfg,
     case OVS_VPORT_TYPE_IP6GRE:
         nl_msg_put_flag(&request, IFLA_GRE_COLLECT_METADATA);
         break;
-    case OVS_VPORT_TYPE_GENEVE:
+    case OVS_VPORT_TYPE_GENEVE: {
+        struct geneve_port_range ports = {
+            .low = htons(GENEVE_SRC_PORT_MIN),
+            .high = htons(GENEVE_SRC_PORT_MAX),
+        };
+
         nl_msg_put_flag(&request, IFLA_GENEVE_COLLECT_METADATA);
         nl_msg_put_u8(&request, IFLA_GENEVE_UDP_ZERO_CSUM6_RX, 1);
         nl_msg_put_be16(&request, IFLA_GENEVE_PORT, tnl_cfg->dst_port);
+        nl_msg_put_unspec(&request, IFLA_GENEVE_PORT_RANGE,
+                          &ports, sizeof ports);
         break;
+    }
     case OVS_VPORT_TYPE_BAREUDP:
         nl_msg_put_be16(&request, IFLA_BAREUDP_ETHERTYPE,
                         tnl_cfg->payload_ethertype);
