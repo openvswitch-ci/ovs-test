@@ -18,8 +18,48 @@
 #define _MOV_AVG_H 1
 
 #include <math.h>
+#include <stdint.h>
+#include <string.h>
 
-/* Moving average helpers. */
+#include "ovs-atomic.h"
+#include "util.h"
+
+/* Moving average helpers.
+ *
+ * Thread-safety
+ * =============
+ *
+ * Only one thread may update a moving average.  Other threads may read it
+ * concurrently.  They get recent values, but not a consistent snapshot: the
+ * fields used by a reader may come from different updates. */
+
+/* Not every OVS atomic implementation supports 'double', so the averages
+ * keep the bits of their doubles in 64-bit atomic integers. */
+BUILD_ASSERT_DECL(sizeof(double) == sizeof(uint64_t));
+
+/* Stores the bit representation of a double.  Use mov_avg_load_double() and
+ * mov_avg_store_double() to access its value. */
+typedef atomic_uint64_t mov_avg_atomic_double;
+
+static double
+mov_avg_load_double(atomic_uint64_t *src)
+{
+    uint64_t bits;
+    double val;
+
+    atomic_read_relaxed(src, &bits);
+    memcpy(&val, &bits, sizeof val);
+    return val;
+}
+
+static void
+mov_avg_store_double(atomic_uint64_t *dst, double val)
+{
+    uint64_t bits;
+
+    memcpy(&bits, &val, sizeof bits);
+    atomic_store_relaxed(dst, bits);
+}
 
 /* Cumulative Moving Average.
  *
@@ -32,45 +72,49 @@
  */
 
 struct mov_avg_cma {
-    unsigned long long int count;
-    double mean;
-    double sum_dsquared;
+    atomic_uint64_t count;
+    mov_avg_atomic_double mean;
+    mov_avg_atomic_double sum_dsquared;
 };
-
-#define MOV_AVG_CMA_INITIALIZER \
-    { .count = 0, .mean = .0, .sum_dsquared = .0 }
 
 static inline void
 mov_avg_cma_init(struct mov_avg_cma *cma)
 {
-    *cma = (struct mov_avg_cma) MOV_AVG_CMA_INITIALIZER;
+    atomic_init(&cma->count, 0);
+    atomic_init(&cma->mean, 0);
+    atomic_init(&cma->sum_dsquared, 0);
 }
 
 static inline void
 mov_avg_cma_update(struct mov_avg_cma *cma, double new_val)
 {
+    double sum_dsquared = mov_avg_load_double(&cma->sum_dsquared);
+    double mean = mov_avg_load_double(&cma->mean);
     double new_mean;
+    uint64_t count;
 
-    cma->count++;
-    new_mean = cma->mean + (new_val - cma->mean) / cma->count;
+    count = atomic_count_inc64(&cma->count) + 1;
+    new_mean = mean + (new_val - mean) / count;
+    sum_dsquared += (new_val - new_mean) * (new_val - mean);
 
-    cma->sum_dsquared += (new_val - new_mean) * (new_val - cma->mean);
-    cma->mean = new_mean;
+    mov_avg_store_double(&cma->sum_dsquared, sum_dsquared);
+    mov_avg_store_double(&cma->mean, new_mean);
 }
 
 static inline double
 mov_avg_cma(struct mov_avg_cma *cma)
 {
-    return cma->mean;
+    return mov_avg_load_double(&cma->mean);
 }
 
 static inline double
 mov_avg_cma_std_dev(struct mov_avg_cma *cma)
 {
+    uint64_t count = atomic_count_get64(&cma->count);
     double variance = 0.0;
 
-    if (cma->count > 1) {
-        variance = cma->sum_dsquared / (cma->count - 1);
+    if (count > 1) {
+        variance = mov_avg_load_double(&cma->sum_dsquared) / (count - 1);
     }
 
     return sqrt(variance);
@@ -107,33 +151,29 @@ mov_avg_cma_std_dev(struct mov_avg_cma *cma)
 
 struct mov_avg_ema {
     double alpha; /* 'Smoothing' factor. */
-    double mean;
-    double variance;
+    mov_avg_atomic_double mean;
+    mov_avg_atomic_double variance;
     bool initialized;
 };
 
-/* Choose alpha explicitly. */
-#define MOV_AVG_EMA_INITIALIZER_ALPHA(a) { \
-    .initialized = false, \
-    .alpha = (a), .variance = 0.0, .mean = 0.0 \
-}
-
 /* Choose alpha to consider 'N' past periods as 86% of the EMA. */
-#define MOV_AVG_EMA_INITIALIZER(n_elem) \
-    MOV_AVG_EMA_INITIALIZER_ALPHA(2.0 / ((double)(n_elem) + 1.0))
+#define MOV_AVG_EMA_ALPHA(n_elem) (2.0 / ((double)(n_elem) + 1.0))
 
 static inline void
 mov_avg_ema_init_alpha(struct mov_avg_ema *ema,
                        double alpha)
 {
-    *ema = (struct mov_avg_ema) MOV_AVG_EMA_INITIALIZER_ALPHA(alpha);
+    ema->alpha = alpha;
+    atomic_init(&ema->mean, 0);
+    atomic_init(&ema->variance, 0);
+    ema->initialized = false;
 }
 
 static inline void
 mov_avg_ema_init(struct mov_avg_ema *ema,
                  unsigned long long int n_elem)
 {
-    *ema = (struct mov_avg_ema) MOV_AVG_EMA_INITIALIZER(n_elem);
+    mov_avg_ema_init_alpha(ema, MOV_AVG_EMA_ALPHA(n_elem));
 }
 
 static inline void
@@ -141,31 +181,36 @@ mov_avg_ema_update(struct mov_avg_ema *ema, double new_val)
 {
     const double alpha = ema->alpha;
     double alpha_diff;
+    double variance;
+    double mean;
     double diff;
 
     if (!ema->initialized) {
         ema->initialized = true;
-        ema->mean = new_val;
+        mov_avg_store_double(&ema->mean, new_val);
         return;
     }
 
-    diff = new_val - ema->mean;
+    mean = mov_avg_load_double(&ema->mean);
+    variance = mov_avg_load_double(&ema->variance);
+    diff = new_val - mean;
     alpha_diff = alpha * diff;
 
-    ema->variance = (1.0 - alpha) * (ema->variance + alpha_diff * diff);
-    ema->mean = ema->mean + alpha_diff;
+    variance = (1.0 - alpha) * (variance + alpha_diff * diff);
+    mov_avg_store_double(&ema->variance, variance);
+    mov_avg_store_double(&ema->mean, mean + alpha_diff);
 }
 
 static inline double
 mov_avg_ema(struct mov_avg_ema *ema)
 {
-    return ema->mean;
+    return mov_avg_load_double(&ema->mean);
 }
 
 static inline double
 mov_avg_ema_std_dev(struct mov_avg_ema *ema)
 {
-    return sqrt(ema->variance);
+    return sqrt(mov_avg_load_double(&ema->variance));
 }
 
 #endif /* _MOV_AVG_H */
