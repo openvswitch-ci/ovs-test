@@ -5211,6 +5211,12 @@ packet_execute_prepare(struct ofproto *ofproto_,
     execute->actions = xmemdup(aux->odp_actions.data, aux->odp_actions.size);
     execute->actions_len = aux->odp_actions.size;
 
+    /* The flow decoded from a packet-out has no tunnel metadata table.  Use
+     * the current one, as the translation does, so that the datapath can
+     * encode the Geneve options of the packet. */
+    if (!opo->flow->tunnel.metadata.tab) {
+        opo->flow->tunnel.metadata.tab = ofproto_get_tun_tab(ofproto_);
+    }
     pkt_metadata_from_flow(&opo->packet->md, opo->flow);
     execute->packet = opo->packet;
     execute->flow = opo->flow;

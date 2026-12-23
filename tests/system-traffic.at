@@ -1077,6 +1077,39 @@ OVS_APP_EXIT_AND_WAIT([ovs-ofctl])
 OVS_TRAFFIC_VSWITCHD_STOP
 AT_CLEANUP
 
+AT_SETUP([datapath - packet-out with geneve tun_metadata])
+OVS_CHECK_GENEVE()
+
+OVS_TRAFFIC_VSWITCHD_START()
+
+ADD_OVS_TUNNEL([geneve], [br0], [at_gnv0], [172.31.1.1], [10.1.1.100/24])
+
+AT_CHECK([ovs-ofctl add-tlv-map br0 "{class=0xffff,type=0,len=4}->tun_metadata0"])
+AT_CHECK([ovs-ofctl add-flow br0 \
+            "in_port=at_gnv0,tun_metadata0=0xa,actions=output:LOCAL"])
+
+dnl Inject a packet as if it was received on the tunnel port, with the
+dnl tunnel destination set and Geneve metadata.  With the kernel datapath,
+dnl the tunnel metadata table is needed to encode the Geneve options.
+dnl The frame is a broadcast ARP request; any Ethernet frame would do.
+pkt=fffffffffffffa163e949d8008060001080006040001fa163e949d80
+pkt=${pkt}c0a820300000000000000a0000fe
+match="in_port=at_gnv0 tun_src=172.31.1.1 tun_dst=172.31.1.100"
+match="$match tun_metadata0=0xa"
+AT_CHECK([ovs-ofctl -O OpenFlow15 packet-out br0 \
+            "$match packet=$pkt actions=table"])
+AT_CHECK([ovs-ofctl dump-flows br0 "tun_metadata0=0xa" | \
+            grep -q "n_packets=1,"])
+
+dnl Same packet-out in a bundle, which runs at commit time.
+echo "packet-out $match packet=$pkt actions=table" > bundle.txt
+AT_CHECK([ovs-ofctl -O OpenFlow15 bundle br0 bundle.txt])
+AT_CHECK([ovs-ofctl dump-flows br0 "tun_metadata0=0xa" | \
+            grep -q "n_packets=2,"])
+
+OVS_TRAFFIC_VSWITCHD_STOP
+AT_CLEANUP
+
 AT_SETUP([datapath - ping over geneve6 tunnel])
 AT_SKIP_IF([test $HAVE_NC = no])
 OVS_CHECK_GENEVE_UDP6ZEROCSUM()
