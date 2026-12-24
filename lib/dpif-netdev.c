@@ -3172,6 +3172,7 @@ dp_netdev_flow_add(struct dp_netdev_pmd_thread *pmd,
     atomic_init(&flow->offload_queue_depth, 0);
     flow->batch = NULL;
     flow->orig_in_port = orig_in_port;
+    flow->tnl_eth_src = eth_addr_zero;
     *CONST_CAST(unsigned *, &flow->pmd_id) = pmd->core_id;
     *CONST_CAST(struct flow *, &flow->flow) = match->flow;
     *CONST_CAST(ovs_u128 *, &flow->ufid) = *ufid;
@@ -7254,6 +7255,16 @@ packet_enqueue_to_flow_map(struct dp_packet *packet,
  * By doing batching SMC lookup, we can use prefetch
  * to hide memory access latency.
  */
+static bool
+dp_netdev_flow_tnl_eth_src_matches(const struct dp_netdev_flow *flow,
+                                   const struct dp_packet *packet)
+{
+    return packet->md.recirc_id
+           || !packet->md.tnl_eth_valid
+           || eth_addr_is_zero(packet->md.tnl_eth_src)
+           || eth_addr_equals(packet->md.tnl_eth_src, flow->tnl_eth_src);
+}
+
 static inline void
 smc_lookup_batch(struct dp_netdev_pmd_thread *pmd,
             struct netdev_flow_key *keys,
@@ -7288,8 +7299,10 @@ smc_lookup_batch(struct dp_netdev_pmd_thread *pmd,
             CMAP_NODE_FOR_EACH (flow, node, flow_node) {
                 /* Since we dont have per-port megaflow to check the port
                  * number, we need to  verify that the input ports match. */
-                if (OVS_LIKELY(dpcls_rule_matches_key(&flow->cr, &keys[i]) &&
-                flow->flow.in_port.odp_port == packet->md.in_port.odp_port)) {
+                if (OVS_LIKELY(dpcls_rule_matches_key(&flow->cr, &keys[i])
+                    && flow->flow.in_port.odp_port
+                       == packet->md.in_port.odp_port
+                    && dp_netdev_flow_tnl_eth_src_matches(flow, packet))) {
                     tcp_flags = miniflow_get_tcp_flags(&keys[i].mf);
 
                     /* SMC hit and emc miss, we insert into EMC */
@@ -7532,6 +7545,9 @@ dfc_processing(struct dp_netdev_pmd_thread *pmd,
 
         /* If EMC is disabled skip emc_lookup */
         flow = (cur_min != 0) ? emc_lookup(&cache->emc_cache, key) : NULL;
+        if (flow && !dp_netdev_flow_tnl_eth_src_matches(flow, packet)) {
+            flow = NULL;
+        }
         if (OVS_LIKELY(flow)) {
             tcp_flags = miniflow_get_tcp_flags(&key->mf);
             n_emc_hit++;
@@ -7593,6 +7609,9 @@ handle_packet_upcall(struct dp_netdev_pmd_thread *pmd,
     int error;
     uint64_t cycles = cycles_counter_update(&pmd->perf_stats);
     odp_port_t orig_in_port = packet->md.orig_in_port;
+    struct eth_addr tnl_eth_src = (!packet->md.recirc_id
+                                   && packet->md.tnl_eth_valid
+                                   ? packet->md.tnl_eth_src : eth_addr_zero);
 
     match.tun_md.valid = false;
     miniflow_expand(&key->mf, &match.flow);
@@ -7645,10 +7664,27 @@ handle_packet_upcall(struct dp_netdev_pmd_thread *pmd,
                                              add_actions->data,
                                              add_actions->size, orig_in_port);
         }
+        if (!eth_addr_is_zero(tnl_eth_src)) {
+            netdev_flow->tnl_eth_src = tnl_eth_src;
+        }
         ovs_mutex_unlock(&pmd->flow_mutex);
         uint32_t hash = dp_netdev_flow_hash(&netdev_flow->ufid);
         smc_insert(pmd, key, hash);
         emc_probabilistic_insert(pmd, key, netdev_flow);
+    } else if (!eth_addr_is_zero(tnl_eth_src)) {
+        struct dp_netdev_flow *netdev_flow;
+
+        ovs_mutex_lock(&pmd->flow_mutex);
+        netdev_flow = dp_netdev_pmd_lookup_flow(pmd, key, NULL);
+        if (netdev_flow && !netdev_flow->dead) {
+            netdev_flow->tnl_eth_src = tnl_eth_src;
+            uint32_t hash = dp_netdev_flow_hash(&netdev_flow->ufid);
+            ovs_mutex_unlock(&pmd->flow_mutex);
+            smc_insert(pmd, key, hash);
+            emc_probabilistic_insert(pmd, key, netdev_flow);
+        } else {
+            ovs_mutex_unlock(&pmd->flow_mutex);
+        }
     }
     if (pmd_perf_metrics_enabled(pmd)) {
         /* Update upcall stats. */
@@ -7686,7 +7722,15 @@ fast_path_processing(struct dp_netdev_pmd_thread *pmd,
     cls = dp_netdev_pmd_lookup_dpcls(pmd, in_port);
     if (OVS_LIKELY(cls)) {
         any_miss = !dpcls_lookup(cls, (const struct netdev_flow_key **)keys,
-                                rules, cnt, &lookup_cnt);
+                                 rules, cnt, &lookup_cnt);
+        DP_PACKET_BATCH_FOR_EACH (i, packet, packets_) {
+            if (rules[i]
+                && !dp_netdev_flow_tnl_eth_src_matches(
+                        dp_netdev_flow_cast(rules[i]), packet)) {
+                rules[i] = NULL;
+                any_miss = true;
+            }
+        }
     } else {
         any_miss = true;
         memset(rules, 0, sizeof(rules));
@@ -7710,7 +7754,8 @@ fast_path_processing(struct dp_netdev_pmd_thread *pmd,
              * to catch it here than execute a miss. */
             netdev_flow = dp_netdev_pmd_lookup_flow(pmd, keys[i],
                                                     &add_lookup_cnt);
-            if (netdev_flow) {
+            if (netdev_flow
+                && dp_netdev_flow_tnl_eth_src_matches(netdev_flow, packet)) {
                 lookup_cnt += add_lookup_cnt;
                 rules[i] = &netdev_flow->cr;
                 continue;

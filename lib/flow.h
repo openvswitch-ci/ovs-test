@@ -987,6 +987,7 @@ pkt_metadata_from_flow(struct pkt_metadata *md, const struct flow *flow)
     md->ct_zone = flow->ct_zone;
     md->ct_mark = flow->ct_mark;
     md->ct_label = flow->ct_label;
+    md->tnl_eth_valid = false;
 
     md->ct_orig_tuple_ipv6 = false;
     if (flow->dl_type && is_ct_valid(flow, NULL, NULL)) {

@@ -3707,6 +3707,43 @@ process_special(struct xlate_ctx *ctx, const struct xport *xport)
     }
 }
 
+/* Returns true if the route uses a gateway. */
+static bool
+route_gw_is_set(const struct in6_addr *gw)
+{
+    return ipv6_addr_is_set(gw)
+           && (!IN6_IS_ADDR_V4MAPPED(gw) || in6_addr_get_mapped_ipv4(gw));
+}
+
+static struct xport *
+tnl_find_out_port(const struct xlate_ctx *ctx, const char *out_dev)
+{
+    struct xbridge *xbridge;
+    struct xport *port;
+
+    HMAP_FOR_EACH (xbridge, hmap_node, &ctx->xcfg->xbridges) {
+        if (!strncmp(xbridge->name, out_dev, IFNAMSIZ)) {
+            HMAP_FOR_EACH (port, ofp_node, &xbridge->xports) {
+                if (!strncmp(netdev_get_name(port->netdev),
+                             out_dev, IFNAMSIZ)) {
+                    return port;
+                }
+            }
+        }
+    }
+
+    /* If tunnel IP isn't configured on bridges, then we search all ports. */
+    HMAP_FOR_EACH (xbridge, hmap_node, &ctx->xcfg->xbridges) {
+        HMAP_FOR_EACH (port, ofp_node, &xbridge->xports) {
+            if (!strncmp(netdev_get_name(port->netdev),
+                         out_dev, IFNAMSIZ)) {
+                return port;
+            }
+        }
+    }
+    return NULL;
+}
+
 static int
 tnl_route_lookup_flow(const struct xlate_ctx *ctx,
                       const struct flow *oflow,
@@ -3714,7 +3751,6 @@ tnl_route_lookup_flow(const struct xlate_ctx *ctx,
                       struct xport **out_port)
 {
     char out_dev[IFNAMSIZ];
-    struct xbridge *xbridge;
     struct in6_addr gw;
     struct in6_addr dst;
 
@@ -3723,39 +3759,10 @@ tnl_route_lookup_flow(const struct xlate_ctx *ctx,
         return -ENOENT;
     }
 
-    if (ipv6_addr_is_set(&gw) &&
-        (!IN6_IS_ADDR_V4MAPPED(&gw) || in6_addr_get_mapped_ipv4(&gw))) {
-        *ip = gw;
-    } else {
-        *ip = dst;
-    }
+    *ip = route_gw_is_set(&gw) ? gw : dst;
 
-    HMAP_FOR_EACH (xbridge, hmap_node, &ctx->xcfg->xbridges) {
-        if (!strncmp(xbridge->name, out_dev, IFNAMSIZ)) {
-            struct xport *port;
-
-            HMAP_FOR_EACH (port, ofp_node, &xbridge->xports) {
-                if (!strncmp(netdev_get_name(port->netdev), out_dev, IFNAMSIZ)) {
-                    *out_port = port;
-                    return 0;
-                }
-            }
-        }
-    }
-
-    /* If tunnel IP isn't configured on bridges, then we search all ports. */
-    HMAP_FOR_EACH (xbridge, hmap_node, &ctx->xcfg->xbridges) {
-        struct xport *port;
-
-        HMAP_FOR_EACH (port, ofp_node, &xbridge->xports) {
-            if (!strncmp(netdev_get_name(port->netdev),
-                         out_dev, IFNAMSIZ)) {
-                *out_port = port;
-                return 0;
-            }
-        }
-    }
-    return -ENOENT;
+    *out_port = tnl_find_out_port(ctx, out_dev);
+    return *out_port ? 0 : -ENOENT;
 }
 
 static int
@@ -4454,6 +4461,112 @@ static bool check_neighbor_reply(struct xlate_ctx *ctx, struct flow *flow)
     return false;
 }
 
+/* Returns true if 'xport' owns both 'dmac' and 'dst'. */
+static bool
+xport_matches_tnl_dst(const struct xport *xport, const struct eth_addr dmac,
+                      const struct in6_addr *dst)
+{
+    struct eth_addr mac;
+    struct in6_addr *addrs;
+    struct in6_addr *masks;
+    int n_addrs;
+    int i;
+    bool ret = false;
+
+    if (netdev_get_etheraddr(xport->netdev, &mac)
+        || !eth_addr_equals(mac, dmac)) {
+        return false;
+    }
+
+    if (netdev_get_addr_list(xport->netdev, &addrs, &masks, &n_addrs)) {
+        return false;
+    }
+
+    for (i = 0; i < n_addrs; i++) {
+        if (ipv6_addr_equals(&addrs[i], dst)) {
+            ret = true;
+            break;
+        }
+    }
+
+    free(addrs);
+    free(masks);
+    return ret;
+}
+
+/* Returns true if 'target' is the unique port owning both 'dmac' and 'dst'. */
+static bool
+xport_uniquely_matches_tnl_dst(const struct xlate_ctx *ctx,
+                               const struct xport *target,
+                               const struct eth_addr dmac,
+                               const struct in6_addr *dst)
+{
+    struct xbridge *xbridge;
+
+    if (!xport_matches_tnl_dst(target, dmac, dst)) {
+        return false;
+    }
+
+    HMAP_FOR_EACH (xbridge, hmap_node, &ctx->xcfg->xbridges) {
+        struct xport *port;
+
+        HMAP_FOR_EACH (port, ofp_node, &xbridge->xports) {
+            if (port != target && xport_matches_tnl_dst(port, dmac, dst)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+/* Learn the outer source MAC of a native tunnel packet after decap, only if
+ * the return route is on-link through the tunnel termination device. */
+static void
+tnl_snoop_decap(const struct xlate_ctx *ctx, const struct xport *in_port,
+                const struct flow *flow, const struct dp_packet *packet)
+{
+    const struct netdev_tunnel_config *cfg;
+    struct in6_addr s_ip6, d_ip6, src, gw;
+    struct eth_addr smac, dmac;
+    char out_dev[IFNAMSIZ];
+    struct xport *out_port;
+    uint32_t mark;
+
+    if (!packet->md.tnl_eth_valid) {
+        return;
+    }
+
+    smac = packet->md.tnl_eth_src;
+    dmac = packet->md.tnl_eth_dst;
+    if (eth_addr_is_zero(smac) || eth_addr_is_zero(dmac)) {
+        return;
+    }
+
+    cfg = netdev_get_tunnel_config(in_port->netdev);
+    if (!cfg) {
+        return;
+    }
+
+    mark = cfg->set_egress_pkt_mark ? cfg->egress_pkt_mark : 0;
+    s_ip6 = flow_tnl_src(&flow->tunnel);
+    d_ip6 = flow_tnl_dst(&flow->tunnel);
+    src = cfg->ip_src_flow ? d_ip6 : cfg->ipv6_src;
+
+    if (!ovs_router_lookup(mark, &s_ip6, out_dev, &src, &gw)
+        || route_gw_is_set(&gw)) {
+        return;
+    }
+
+    out_port = tnl_find_out_port(ctx, out_dev);
+    if (!out_port
+        || !xport_uniquely_matches_tnl_dst(ctx, out_port, dmac, &d_ip6)) {
+        return;
+    }
+
+    tnl_neigh_set(out_port->xbridge->name, &s_ip6, smac);
+}
+
 static bool
 terminate_native_tunnel(struct xlate_ctx *ctx, const struct xport *xport,
                         struct flow *flow, struct flow_wildcards *wc,
@@ -4477,19 +4590,6 @@ terminate_native_tunnel(struct xlate_ctx *ctx, const struct xport *xport,
             (check_neighbor_reply(ctx, flow) || is_garp(flow, wc))) {
             tnl_neigh_snoop(flow, wc, ctx->xbridge->name,
                             ctx->xin->allow_side_effects);
-        } else if (*tnl_port != ODPP_NONE &&
-                   ctx->xin->allow_side_effects &&
-                   dl_type_is_ip_any(flow->dl_type)) {
-            struct eth_addr mac = flow->dl_src;
-            struct in6_addr s_ip6;
-
-            if (flow->dl_type == htons(ETH_TYPE_IP)) {
-                in6_addr_set_mapped_ipv4(&s_ip6, flow->nw_src);
-            } else {
-                s_ip6 = flow->ipv6_src;
-            }
-
-            tnl_neigh_set(ctx->xbridge->name, &s_ip6, mac);
         }
     }
 
@@ -8482,6 +8582,22 @@ xlate_actions(struct xlate_in *xin, struct xlate_out *xout)
         ctx.conntracked = true;
     }
 
+    /* Get the proximate input port of the packet.  (If xin->frozen_state,
+     * flow->in_port is the ultimate input port of the packet.) */
+    struct xport *in_port = get_ofp_port(xbridge,
+                                         ctx.base_flow.in_port.ofp_port);
+    if (in_port && !in_port->peer) {
+        ctx.xin->xport_uuid = in_port->uuid;
+    }
+
+    if (!xin->frozen_state && !flow->recirc_id && in_port
+        && in_port->is_tunnel && xin->allow_side_effects && xin->packet
+        && xin->packet->md.tnl_eth_valid
+        && ovs_native_tunneling_is_on(xbridge->ofproto)
+        && flow_tnl_dst_is_set(&flow->tunnel)) {
+        tnl_snoop_decap(&ctx, in_port, flow, xin->packet);
+    }
+
     /* Tunnel metadata in udpif format must be normalized before translation. */
     if (flow->tunnel.flags & FLOW_TNL_F_UDPIF) {
         const struct tun_table *tun_tab = ofproto_get_tun_tab(
@@ -8504,14 +8620,6 @@ xlate_actions(struct xlate_in *xin, struct xlate_out *xout)
             &ctx.xbridge->ofproto->up);
     }
     ctx.wc->masks.tunnel.metadata.tab = flow->tunnel.metadata.tab;
-
-    /* Get the proximate input port of the packet.  (If xin->frozen_state,
-     * flow->in_port is the ultimate input port of the packet.) */
-    struct xport *in_port = get_ofp_port(xbridge,
-                                         ctx.base_flow.in_port.ofp_port);
-    if (in_port && !in_port->peer) {
-        ctx.xin->xport_uuid = in_port->uuid;
-    }
 
     if (flow->packet_type != htonl(PT_ETH) && in_port &&
         in_port->pt_mode == NETDEV_PT_LEGACY_L3 && ctx.table_id == 0) {

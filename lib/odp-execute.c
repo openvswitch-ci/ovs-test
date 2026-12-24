@@ -486,6 +486,7 @@ odp_execute_set_action(struct dp_packet *packet, const struct nlattr *a)
 
     case OVS_KEY_ATTR_TUNNEL:
         odp_set_tunnel_action(a, &md->tunnel);
+        md->tnl_eth_valid = false;
         break;
 
     case OVS_KEY_ATTR_SKB_MARK:

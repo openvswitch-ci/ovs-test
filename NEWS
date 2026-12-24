@@ -8,6 +8,10 @@ Post-v4.0.0
      * Added JSON output support (--format json) for 'fdb/stats-show',
        'upcall/show', 'dpif-netdev/pmd-sleep-show'.
    - Userspace datapath:
+     * Native tunnels learn neighbor MACs from encapsulated traffic only
+       if the return route is on-link through the receiving port.  This
+       avoids learning a router's MAC as the remote VTEP's MAC while
+       preserving BFD recovery after an on-link VTEP's MAC changes.
      * IP fragments rejected during reassembly are now dropped instead of
        being sent to the flow pipeline with ct_state=invalid.  RFC 791
        allows IPv4 overlap reassembly.  IPv4 and IPv6 are handled the

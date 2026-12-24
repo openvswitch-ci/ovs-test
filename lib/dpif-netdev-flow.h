@@ -102,6 +102,7 @@ struct dp_netdev_flow {
     atomic_int offload_queue_depth;
     uint64_t simple_match_mark;  /* Unique flow mark for the simple match. */
     odp_port_t orig_in_port;
+    struct eth_addr tnl_eth_src;
 
     /* Statistics. */
     struct dp_netdev_flow_stats stats;

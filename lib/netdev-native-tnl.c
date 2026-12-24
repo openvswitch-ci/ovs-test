@@ -117,6 +117,13 @@ ip_extract_tnl_md(struct dp_packet *packet, struct flow_tnl *tnl,
     /* The parser checked the header lengths for the IP type given by the
      * EtherType, so use it as well. */
     if (dp_packet_is_eth(packet)) {
+        const struct eth_header *eth = dp_packet_eth(packet);
+
+        if (eth) {
+            packet->md.tnl_eth_src = eth->eth_src;
+            packet->md.tnl_eth_dst = eth->eth_dst;
+            packet->md.tnl_eth_valid = true;
+        }
         dl_type = get_unaligned_be16(
                     dp_packet_at_assert(packet, packet->l3_ofs - 2, 2));
     } else {
