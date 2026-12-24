@@ -250,6 +250,74 @@ AT_CLEANUP
 
 
 
+OVS_START_SHELL_HELPERS
+# ovsdb_cluster_append_record FILE JSON
+#
+# Appends JSON to the clustered database FILE as a well-formed log
+# record, i.e. "OVSDB CLUSTER <length> <sha1>" followed by the body,
+# where both the length and the SHA-1 cover the body and its trailing
+# new-line.
+ovsdb_cluster_append_record () {
+    printf '%s\n' "$2" > record.body
+    local len=`wc -c < record.body | tr -d ' '`
+    local sum=`sha1sum record.body | cut -d' ' -f1`
+    printf 'OVSDB CLUSTER %s %s\n' $len $sum >> "$1"
+    cat record.body >> "$1"
+}
+OVS_END_SHELL_HELPERS
+
+AT_BANNER([OVSDB cluster - committed entry that cannot be applied])
+
+# A clustered server that fails to apply an entry that the cluster has
+# already committed has diverged from the cluster.  It must not go on
+# as if nothing had happened: its storage has to be marked
+# inconsistent.
+AT_SETUP([OVSDB cluster - committed entry with invalid format])
+AT_KEYWORDS([ovsdb server negative unix cluster inconsistent])
+
+schema=$abs_srcdir/idltest.ovsschema
+schema_name=`ovsdb-tool schema-name $schema`
+ctl=`pwd`/s1
+status="ovsdb-server/get-db-storage-status $schema_name"
+AT_CHECK([ovsdb-tool create-cluster s1.db $schema unix:s1.raft])
+
+# Start the server once, so that it writes the records of its first
+# election.
+on_exit 'kill `cat *.pid`'
+args="-v -vconsole:off -vsyslog:off --detach --no-chdir"
+args="$args --log-file=s1.log --pidfile=s1.pid --unixctl=s1"
+args="$args --remote=punix:s1.ovsdb"
+AT_CHECK([ovsdb-server $args s1.db])
+AT_CHECK([ovsdb_client_wait unix:s1.ovsdb $schema_name connected])
+AT_CHECK([ovs-appctl -t $ctl $status], [0], [dnl
+status: ok
+])
+OVS_APP_EXIT_AND_WAIT_BY_TARGET([$ctl], [s1.pid])
+
+# Append a committed entry whose payload is not a [schema, transaction]
+# pair.  It is a valid log record, so that the log layer accepts it,
+# but the server cannot apply it.
+log=`ovsdb-tool show-log s1.db`
+index=`echo "$log" | sed -n 's/^ index: //p' | tail -n 1`
+term=`echo "$log" | sed -n 's/^ term: //p' | tail -n 1`
+index=`expr $index + 1`
+eid=11111111-1111-4111-8111-111111111111
+entry="{\"eid\":\"$eid\",\"data\":[[1]],"
+entry="$entry\"term\":$term,\"index\":$index}"
+ovsdb_cluster_append_record s1.db "$entry"
+ovsdb_cluster_append_record s1.db "{\"commit_index\":$index}"
+
+AT_CHECK([ovsdb-server $args s1.db])
+OVS_WAIT_UNTIL([grep "invalid commit format" s1.log])
+
+# The storage must be marked as inconsistent.
+AT_CHECK([ovs-appctl -t $ctl $status], [0], [dnl
+status: ovsdb error: inconsistent data
+])
+
+OVS_APP_EXIT_AND_WAIT_BY_TARGET([$ctl], [s1.pid])
+AT_CLEANUP
+
 AT_BANNER([OVSDB cluster election timer change])
 
 AT_SETUP([OVSDB cluster - election timer change])

@@ -1098,9 +1098,19 @@ read_db(struct server_config *config, struct db *db)
         }
     }
 
-    /* Log error but otherwise ignore it.  Probably the database just
-     * got truncated due to power failure etc. and we should use its
-     * current contents. */
+    /* For a standalone database, log the error but otherwise ignore it.
+     * Probably the database just got truncated due to power failure etc. and
+     * we should use its current contents.
+     *
+     * That does not hold for a clustered database: a failure here means that
+     * an entry committed by the cluster could not be applied, so this server
+     * has diverged from it.  Mark the storage as inconsistent, which makes
+     * all further writes fail, instead of continuing as if nothing happened.
+     * (This is a no-op if the error is already set.) */
+    if (ovsdb_storage_is_clustered(db->db->storage)) {
+        ovsdb_storage_unread(db->db->storage);
+    }
+
     char *msg = ovsdb_error_to_string_free(error);
     VLOG_ERR("%s", msg);
     free(msg);
